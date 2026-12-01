@@ -7,3 +7,6 @@ repository.workspace = true
 
 [dependencies]
 cmm2-core = { path = "../cmm2-core" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"

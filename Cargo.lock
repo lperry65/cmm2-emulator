@@ -64,6 +64,7 @@ name = "cmm2-jit"
 version = "0.1.0"
 dependencies = [
  "cmm2-core",
+ "libc",
 ]
 
 [[package]]
