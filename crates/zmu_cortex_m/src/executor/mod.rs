@@ -205,7 +205,6 @@ trait ExecutorHelper {
     fn condition_passed(&self) -> bool;
     fn condition_passed_b(&self, cond: Condition) -> bool;
     fn integer_zero_divide_trapping_enabled(&self) -> bool;
-    fn set_itstate(&mut self, state: u8);
     fn it_advance(&mut self);
     fn in_it_block(&self) -> bool;
     #[allow(dead_code)]
@@ -299,9 +298,10 @@ impl Processor {
         }
     }
 
-    /// Count `count` cycles: the cycle counter, DWT and `SysTick`.
+    /// Count `count` cycles: the cycle counter, DWT and `SysTick`. It is public so that a JIT
+    /// can charge a block's cycles in one call.
     #[inline(always)]
-    pub(crate) fn account_cycles(&mut self, count: u32) {
+    pub fn account_cycles(&mut self, count: u32) {
         self.account_cycles_with(count, true);
     }
 
@@ -315,6 +315,18 @@ impl Processor {
         if (self.syst_csr & 1) != 0 {
             self.syst_step(count);
         }
+    }
+
+    /// Adds `count` cycles to the cycle counter and advances DWT and `SysTick`, exactly as
+    /// `account_cycles` does, but with `SysTick` worked out in one step instead of one cycle at
+    /// a time. A JIT that translates code calls it once when control leaves a block of it; in
+    /// this build nothing outside the tests calls it, because the stub translates nothing.
+    pub fn catch_up_counters(&mut self, count: u32) {
+        self.cycle_count += u64::from(count);
+        if (self.dwt_ctrl & 1) != 0 {
+            self.dwt_tick(count);
+        }
+        self.syst_step_closed_form(count);
     }
 
     #[cfg(not(feature = "armv6m"))]
@@ -444,10 +456,6 @@ impl Processor {
 }
 
 impl ExecutorHelper for Processor {
-    fn set_itstate(&mut self, state: u8) {
-        self.itstate = state;
-    }
-
     fn it_advance(&mut self) {
         if self.itstate != 0 {
             if self.itstate.get_bits(0..3) == 0 {

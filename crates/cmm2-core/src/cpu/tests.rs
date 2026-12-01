@@ -92,6 +92,55 @@ fn run_stops_at_the_instruction_limit() {
     assert_eq!(cpu.instruction_count(), 12);
 }
 
+// The seam: every instruction the run loop executes goes through a strategy, and the
+// interpreter is the strategy `run` uses.
+struct Counting {
+    calls: u64,
+}
+
+impl ExecutionStrategy for Counting {
+    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+        self.calls += 1;
+        cpu.step()
+    }
+}
+
+// The default run must keep the interpreter's own figures, not merely agree with another run of
+// the same code: these are the values `run` gave at 62f4c62, before the seam.
+#[test]
+fn the_interpreter_strategy_gives_the_same_run_as_the_default() {
+    let mut default = cpu(&THREE);
+    assert_eq!(default.run(7), Stop::InstructionLimit);
+    let mut seamed = cpu(&THREE);
+    assert_eq!(
+        seamed.run_until_with(7, None, &mut Interpreter),
+        Stop::InstructionLimit
+    );
+    for machine in [&mut default, &mut seamed] {
+        assert_eq!(machine.instruction_count(), 7);
+        assert_eq!(machine.cycle_count(), 15);
+        assert_eq!(machine.pc(), 0x0800_0106);
+        assert_eq!(machine.reg(0), 1);
+        assert_eq!(machine.reg(1), 2);
+        assert_eq!(machine.reg(2), 3);
+        assert_eq!(machine.reg(13), 0x2000_8000);
+        assert_eq!(machine.reg(15), 0x0800_010a);
+        for n in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14] {
+            assert_eq!(machine.reg(n), 0, "r{n}");
+        }
+    }
+}
+
+#[test]
+fn the_run_loop_asks_the_strategy_for_each_block() {
+    let mut cpu = cpu(&THREE);
+    let mut counting = Counting { calls: 0 };
+    cpu.run_until_with(5, None, &mut counting);
+    assert_eq!(counting.calls, 5);
+    assert_eq!(cpu.instruction_count(), 5);
+    assert_eq!(cpu.reg(0), 1);
+}
+
 #[test]
 fn loads_and_stores_reach_the_machine() {
     let code: Vec<u16> = [&STORES[..], &STORES_POOL[..]].concat();

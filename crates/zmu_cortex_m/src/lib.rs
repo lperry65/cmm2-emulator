@@ -68,6 +68,23 @@ pub enum ProcessorMode {
     HandlerMode,
 }
 
+/// The core's interrupt masks, the CONTROL bits and the execution mode, as one value for a
+/// harness that compares two cores. It is read-only: a translated block never changes these, so
+/// nothing needs to write them through this type.
+#[derive(PartialEq, Eq, Debug, Copy, Clone)]
+pub struct MaskState {
+    /// PRIMASK.
+    pub primask: bool,
+    /// FAULTMASK, false in the armv6m build, which has no such register.
+    pub faultmask: bool,
+    /// BASEPRI, 0 in the armv6m build, which has no such register.
+    pub basepri: u8,
+    /// The CONTROL bits, as `From<Control> for u8` packs them.
+    pub control: u8,
+    /// True in handler mode.
+    pub handler_mode: bool,
+}
+
 type SemihostingCall = Option<Box<dyn FnMut(&SemihostingCommand) -> SemihostingResponse>>;
 
 /// External device/peripheral bus attachment owned by the caller.
@@ -605,6 +622,30 @@ impl Processor {
         self.itstate
     }
 
+    /// Sets the IT state. A JIT that hands an instruction inside an IT block back to the
+    /// interpreter puts the block's state back with this.
+    pub fn set_itstate(&mut self, state: u8) {
+        self.itstate = state;
+    }
+
+    /// The masks, the CONTROL bits and the mode. A translated block never changes them, and
+    /// this is how the lockstep harness reads them; nothing writes them through here.
+    pub fn mask_state(&self) -> MaskState {
+        MaskState {
+            primask: self.primask,
+            #[cfg(not(feature = "armv6m"))]
+            faultmask: self.faultmask,
+            #[cfg(feature = "armv6m")]
+            faultmask: false,
+            #[cfg(not(feature = "armv6m"))]
+            basepri: self.basepri,
+            #[cfg(feature = "armv6m")]
+            basepri: 0,
+            control: u8::from(self.control),
+            handler_mode: self.mode == ProcessorMode::HandlerMode,
+        }
+    }
+
     /// Check if currently running in privileged mode
     pub fn current_mode_is_privileged(&self) -> bool {
         self.mode == ProcessorMode::HandlerMode || !self.control.n_priv
@@ -639,5 +680,60 @@ impl fmt::Display for Processor {
             self.get_r(Reg::SP),
             self.get_r(Reg::LR)
         )
+    }
+}
+
+#[cfg(test)]
+mod mask_state_tests {
+    use super::{Processor, ProcessorMode};
+
+    // FAULTMASK, BASEPRI, CONTROL and the mode are staged differently from every other and from
+    // their reset values, and each is asserted on its own: a getter that swaps two fields, or
+    // returns a constant, cannot pass. PRIMASK keeps its reset value on the armv7-m build, where
+    // `tests/exports.rs` pins it with the instructions that move it; the armv6m build stages it
+    // instead, because it has no FAULTMASK.
+    #[test]
+    fn test_mask_state_reports_each_field_on_its_own() {
+        let mut processor = Processor::new();
+        processor.control.n_priv = true;
+        processor.control.sp_sel = true;
+        #[cfg(feature = "has-fp")]
+        {
+            processor.control.fpca = true;
+        }
+        processor.mode = ProcessorMode::HandlerMode;
+        #[cfg(not(feature = "armv6m"))]
+        {
+            processor.faultmask = true;
+            processor.basepri = 0x5a;
+        }
+        #[cfg(feature = "armv6m")]
+        {
+            processor.primask = true;
+        }
+
+        let state = processor.mask_state();
+
+        #[cfg(not(feature = "armv6m"))]
+        assert!(!state.primask);
+        #[cfg(feature = "armv6m")]
+        assert!(state.primask);
+        #[cfg(not(feature = "armv6m"))]
+        {
+            assert!(state.faultmask);
+            assert_eq!(state.basepri, 0x5a);
+        }
+        #[cfg(feature = "armv6m")]
+        {
+            assert!(!state.faultmask);
+            assert_eq!(state.basepri, 0);
+        }
+        // With an FPU the staged CONTROL is all three bits, so a getter that drops bit 2 reads
+        // 0b11 here.
+        #[cfg(feature = "has-fp")]
+        assert_eq!(state.control, 0b111);
+        #[cfg(not(feature = "has-fp"))]
+        assert_eq!(state.control, 0b11);
+        assert!(state.handler_mode);
     }
 }

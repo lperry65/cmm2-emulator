@@ -13,6 +13,7 @@ mod irq;
 mod ltdc;
 mod machine;
 mod memory;
+pub mod oracle;
 mod otg;
 mod peripheral;
 mod profile;
@@ -32,7 +33,10 @@ mod usb_keyboard;
 
 pub use clock::{CORE_HZ, Clock};
 pub use console::Console;
-pub use cpu::{Cpu, CpuError, Fault, NoLayout, PersistentError, PersistentSizeError, Stop};
+pub use cpu::{
+    Cpu, CpuError, ExecutionStrategy, Fault, Interpreter, NoLayout, PersistentError,
+    PersistentSizeError, Stop,
+};
 pub use display::{Frame, FrameError};
 pub use ds3231::{Ds3231Slot, FixedClock, HostClock, HostNow, HostTime, OffsetError, STATE_SIZE};
 pub use firmware::{FLASH_BASE, FLASH_SIZE, Firmware, FirmwareError, VectorTable};

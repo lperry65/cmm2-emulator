@@ -192,8 +192,10 @@ The recommendation and the nine questions it left are on issue 74, and I answere
 2026-11-25. The answers keep the hand-written emitter and narrow the host to Linux x86-64 for now,
 with nothing built now that rules out Windows x86-64 or an ARM host later. On floating point the
 answer goes against the study's recommendation: exact-but-slow is not good enough to ship, so
-native SSE2 floating point with Arm's exact results is part of milestone 4. None of the JIT is
-built; work starts with M0, the seam and the comparison harness.
+native SSE2 floating point with Arm's exact results is part of milestone 4. I have built M0, the
+seam and the comparison harness: the interpreter and a JIT strategy run the same firmware in
+lockstep and are compared, and `cmm2-jit`'s only strategy is a stub, so no translated code runs
+yet.
 
 ## Windows
 
