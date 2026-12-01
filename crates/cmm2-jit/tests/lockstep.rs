@@ -320,7 +320,7 @@ struct StopsWithFault {
 }
 
 impl ExecutionStrategy for StopsWithFault {
-    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+    fn run_block(&mut self, cpu: &mut Cpu, _budget: u64, _stop_at: Option<u32>) -> Option<Fault> {
         cpu.step();
         if self.stopped {
             None

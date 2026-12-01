@@ -10,10 +10,12 @@ use zmu_cortex_m::Processor;
 use zmu_cortex_m::bus::Bus;
 use zmu_cortex_m::core::fault;
 use zmu_cortex_m::core::fault::FaultTrapMode;
+use zmu_cortex_m::core::instruction::Instruction;
 use zmu_cortex_m::core::register::{BaseReg, Reg};
 use zmu_cortex_m::core::reset::Reset;
 use zmu_cortex_m::core::thumb::ThumbCode;
 use zmu_cortex_m::decoder::Decoder;
+use zmu_cortex_m::decoder::is_thumb32;
 use zmu_cortex_m::executor::Executor;
 use zmu_cortex_m::peripheral::nvic::NVIC;
 
@@ -22,7 +24,7 @@ use crate::ds3231::OffsetError;
 use crate::firmware::{FLASH_BASE, FLASH_SIZE, Firmware};
 use crate::flash_ops::{FlashOp, FlashOps};
 use crate::irq::Irqs;
-use crate::memory::MemoryMap;
+use crate::memory::{DTCM_BASE, DTCM_SIZE, MemoryMap};
 use crate::peripheral::ResetCause;
 use crate::profile::{CLOCK_SIZE, Profile, Region, VERSION_1_SIZE, WITH_DS3231_SIZE, regions_size};
 use crate::settings::{self, Settings};
@@ -152,6 +154,105 @@ pub enum Stop {
     Fault(Fault),
 }
 
+/// The facts section 4 of the M1 plan checks at block entry, in one read of the machine. A
+/// translated block runs only if every one of them says it may; anything else is the
+/// interpreter. The handler-mode fact is not stored here twice: it is the same byte the
+/// harness compares, `Cpu::mask_state`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardFacts {
+    /// The IT state; translated code runs only while it is zero (plan section 7).
+    pub it_state: u8,
+    /// Exceptions pended in the core's controller.
+    pub pending_exception_count: u32,
+    /// An interrupt line waiting to be handed to the controller by the next `step`.
+    pub irq_line_waiting: bool,
+    /// A `wfi` has put the core to sleep.
+    pub sleeping: bool,
+    /// The core is locked up (B1.5.15); it executes nothing.
+    pub locked_up: bool,
+    /// Handler mode, read from `Processor::mask_state`; a block naming BX or BLX register is
+    /// native only in thread mode (plan section 4).
+    pub handler_mode: bool,
+    /// Cycles until a running SysTick reaches zero; `None` while it is stopped, `Some(0)` at
+    /// an expiry.
+    pub cycles_to_systick_expiry: Option<u64>,
+    /// The cycle of the earliest device wake asked for.
+    pub next_wake: Option<u64>,
+    /// The write generation of section 8; a cached block runs only while it still reads the
+    /// value recorded at its translation.
+    pub generation: u64,
+}
+
+/// The state a translated block is handed a copy of: the registers and the condition flags,
+/// plus the guard facts as they stood at entry. The generated code touches nothing but this
+/// context, and `Cpu::block_exit` writes it back in one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockContext {
+    /// r0-r12, in order.
+    pub r: [u32; 13],
+    /// The stack pointer of the bank in use at entry.
+    pub sp: u32,
+    /// The link register.
+    pub lr: u32,
+    /// The address of the block's first instruction; the block writes the address of the
+    /// instruction that follows it.
+    pub pc: u32,
+    /// The condition flags, as xPSR holds them in bits 31..28: `block_exit` rewrites exactly
+    /// these four. Every xPSR bit at or below 27 stays where the machine left it.
+    pub n: bool,
+    pub z: bool,
+    pub c: bool,
+    pub v: bool,
+    /// The facts the guard judged at entry, carried along for the block's own use.
+    pub guard: GuardFacts,
+}
+
+/// One instruction that `Cpu::plan_block` fetched and decoded: the core's decoded form behind
+/// a private newtype. The field is private, with no accessor and no conversion to or from it,
+/// so the walk hands the JIT a descriptor to classify against and its text, not the core's own
+/// enum, and the public surface names no foreign type. Its text is the disassembly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GuestInstr(Instruction);
+
+impl fmt::Display for GuestInstr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// What a `Cpu::plan_block` walk came to: the instructions it fetched and decoded, in order,
+/// and why it stopped.
+#[derive(Debug, PartialEq)]
+pub struct BlockPlan {
+    /// Fetched and decoded instructions in order, each with its address.
+    pub code: Vec<(u32, GuestInstr)>,
+    /// Why the walk stopped.
+    pub stop: PlanStop,
+}
+
+/// Why a `Cpu::plan_block` walk stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStop {
+    /// Reached the cap; the block is complete.
+    Cap,
+    /// This halfword is not flash or a RAM region — a device window, unmapped space, or the
+    /// DTCM. No read was issued at or past this address, so the device and unmapped logs are
+    /// untouched, and no instruction containing this halfword is in the plan.
+    Refused { addr: u32, window: PlanWindow },
+}
+
+/// The ground a refused fetch would have landed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanWindow {
+    /// A peripheral window the map holds, or a core register the core answers itself.
+    Device,
+    /// Space that no window and no region holds.
+    Unmapped,
+    /// The core's own DTCM. A fetch there reads cleanly, but section 8 of the M1 plan keeps
+    /// DTCM blocks out of every cache, because no counter witnesses stores to that window.
+    Dtcm,
+}
+
 /// What runs the guest's instructions inside a run.
 ///
 /// `Cpu::run_until` uses the interpreter, one instruction at a time, and that is the oracle the
@@ -162,19 +263,20 @@ pub trait ExecutionStrategy {
     /// Runs one block of the guest's code from the CPU's current state. Returns the fault that
     /// stopped it, if any, in the form `Cpu::step` returns it.
     ///
-    /// A block runs at least one instruction, and must not run past `stop_at` or the run's
-    /// remaining instruction count: the run loop checks both only between blocks, so a block that
-    /// spanned one would stop the run late. The loop does not pass either value in, so only
-    /// `Interpreter`, whose blocks are one instruction, keeps to this today; a strategy with
-    /// longer blocks will need them passed in.
-    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault>;
+    /// A block runs at least one instruction, and must not run past `stop_at` or `budget`, the
+    /// run's remaining instruction count: the run loop checks both only between blocks, so a
+    /// block that spanned one would stop the run late. The loop passes both in — `budget` is at
+    /// least one, because the loop does not ask for a block once the run has its instructions —
+    /// so a strategy with longer blocks can stop at either. `Interpreter`, whose blocks are one
+    /// instruction, keeps to both whatever they are.
+    fn run_block(&mut self, cpu: &mut Cpu, budget: u64, stop_at: Option<u32>) -> Option<Fault>;
 }
 
 /// The interpreter as a strategy: one instruction per block.
 pub struct Interpreter;
 
 impl ExecutionStrategy for Interpreter {
-    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+    fn run_block(&mut self, cpu: &mut Cpu, _budget: u64, _stop_at: Option<u32>) -> Option<Fault> {
         cpu.step()
     }
 }
@@ -337,8 +439,12 @@ impl Cpu {
     }
 
     /// Carries out the flash changes the controller asked for. They go through the core's own
-    /// writes, which also refresh its decoded instructions.
+    /// writes, which also refresh its decoded instructions. The map never sees these writes,
+    /// so the generation the JIT's block cache reads is moved here.
     fn apply(&mut self, ops: Vec<FlashOp>) {
+        if !ops.is_empty() {
+            self.memory.borrow().bump_generation();
+        }
         for op in ops {
             match op {
                 FlashOp::Erase { base, len } => {
@@ -360,8 +466,9 @@ impl Cpu {
     /// The same, with the guest's code run by `strategy`. The run loop's own work does not
     /// change: its limit, `stop_at`, the lockup check and the trace are all still its, and every
     /// pass of the loop is one block of the strategy. The limit, `stop_at` and the lockup are
-    /// checked between blocks, so a block must not pass `stop_at` or the remaining instruction
-    /// count (see `ExecutionStrategy::run_block`).
+    /// checked between blocks, and the remaining instruction count and `stop_at` are handed to
+    /// each block as well, because a block of a longer strategy must not pass them (see
+    /// `ExecutionStrategy::run_block`).
     pub fn run_until_with(
         &mut self,
         max_instructions: u64,
@@ -417,7 +524,8 @@ impl Cpu {
                 return Stop::Address(pc);
             }
             before(self, pc);
-            if let Some(fault) = strategy.run_block(self) {
+            if let Some(fault) = strategy.run_block(self, limit - self.instruction_count(), stop_at)
+            {
                 return Stop::Fault(fault);
             }
         }
@@ -474,6 +582,224 @@ impl Cpu {
     /// after a run is reading the same byte.
     pub fn mask_state(&self) -> MaskState {
         self.processor.mask_state()
+    }
+
+    /// The write generation of the machine's memory: the code-generation counter of section 8
+    /// of the M1 plan. It moves on every write the map takes and on every flash change
+    /// `apply` carries out; a cached block records it at translation and a translated block
+    /// runs only while it still reads the same. Once the machine is built — the image
+    /// `Cpu::new` copies into flash precedes any planning — three paths change code bytes
+    /// without moving it. A raw guest store into the flash window writes the core's own array and refreshes
+    /// its decode — this fork has no FMC gate to refuse the store at all, itself a flagged
+    /// fidelity gap outside M1's contract — and does not bump. `Cpu::load_settings` and
+    /// `Cpu::load_persistent` write flash through the core with no bump, safe only because
+    /// they run before any cached block can exist. And stores into the DTCM are not counted,
+    /// because `plan_block` refuses DTCM blocks and no cached code there can go stale.
+    pub fn code_generation(&self) -> u64 {
+        self.memory.borrow().generation()
+    }
+
+    /// The IT state of the instruction stream, as `Processor::get_itstate` reports it. The
+    /// guard runs translated code only while this is zero (section 7 of the M1 plan).
+    pub fn it_state(&self) -> u8 {
+        self.processor.get_itstate()
+    }
+
+    /// How many exceptions are pended in the core's controller. The guard runs a translated
+    /// block only while this is zero: the interpreter takes a pended exception at instruction
+    /// granularity, and a native block checks nothing inside itself.
+    pub fn pending_exception_count(&self) -> u32 {
+        self.processor.pending_exception_count
+    }
+
+    /// Whether an interrupt line is waiting to be handed to the interrupt controller by the
+    /// next `step`. Nothing is pending there once it has been handed on; `pending_exception_count`
+    /// then counts what the controller holds.
+    pub fn irq_line_waiting(&self) -> bool {
+        self.irqs.waiting()
+    }
+
+    /// Whether a `wfi` has put the core to sleep. The guard runs no translated block while it
+    /// does: a sleeping step is the interpreter's, and a wake lands at instruction
+    /// granularity there.
+    pub fn is_sleeping(&self) -> bool {
+        self.processor.sleeping
+    }
+
+    /// The cycles until the running SysTick counter reaches zero, or `None` while the counter
+    /// is stopped. Reaching zero sets COUNTFLAG whether or not TICKINT is set, and the harness
+    /// compares SysTick's registers, so a native block must end before it. A counter at zero —
+    /// with any reload — reads zero here: the guard refuses, which is the safe direction a
+    /// wayward count can only ever take.
+    pub fn cycles_to_systick_expiry(&self) -> Option<u64> {
+        if self.processor.syst_csr & 1 == 0 {
+            return None;
+        }
+        Some(u64::from(self.processor.syst_cvr))
+    }
+
+    /// The cycle of the earliest device wake asked for, or `None` while nothing has. A native
+    /// block must end before it: `take_due` ticks the memory at instruction granularity on the
+    /// interpreter, and a tick that could fall inside a block has nothing to land on there.
+    /// Guard arithmetic measures the wait from `Cpu::cycle_count`, the core's own count;
+    /// `Clock::now` is set before each instruction and lags that by up to one instruction.
+    pub fn next_wake(&self) -> Option<u64> {
+        self.clock.next_wake()
+    }
+
+    /// The guard facts, every one read the same way its individual view reads it.
+    fn guard_facts(&self) -> GuardFacts {
+        GuardFacts {
+            it_state: self.it_state(),
+            pending_exception_count: self.pending_exception_count(),
+            irq_line_waiting: self.irq_line_waiting(),
+            sleeping: self.is_sleeping(),
+            locked_up: self.is_locked_up(),
+            handler_mode: self.mask_state().handler_mode,
+            cycles_to_systick_expiry: self.cycles_to_systick_expiry(),
+            next_wake: self.next_wake(),
+            generation: self.code_generation(),
+        }
+    }
+
+    /// Copies the machine's block-visible state out for a translated block: the registers, the
+    /// banked stack pointer, the link register, the pc, the condition flags, and the facts the
+    /// guard has to have judged before the block ran. Nothing here executes or charges; the
+    /// block's own work happens on the returned context.
+    pub fn block_enter(&mut self) -> BlockContext {
+        let psr = self.processor.psr.value;
+        let context = BlockContext {
+            r: self.processor.r0_12,
+            sp: self.processor.get_r(Reg::SP),
+            lr: self.processor.lr,
+            pc: self.processor.get_pc(),
+            n: psr >> 31 & 1 == 1,
+            z: psr >> 30 & 1 == 1,
+            c: psr >> 29 & 1 == 1,
+            v: psr >> 28 & 1 == 1,
+            guard: self.guard_facts(),
+        };
+        debug_assert_eq!(
+            context.guard.it_state, 0,
+            "the guard never starts a block inside an IT block"
+        );
+        context
+    }
+
+    /// Ends a translated block: writes the context back, adds `instructions` to the
+    /// instruction count, charges `cycles` through the closed-form catch-up that M0 proved
+    /// equal to the per-cycle loop, and refreshes the pc cell and the clock. `Cpu::step`
+    /// sets both before each instruction, so a finished run leaves the clock at the start
+    /// of its last one; here the clock takes the cycle the block ended on, which is where
+    /// `step` would set it before the next instruction. It writes back only what a block can
+    /// change: r0-r12, the SP bank in use, LR, the pc, and the four condition flags — masks,
+    /// CONTROL, the mode and every xPSR bit at or below 27 belong to the interpreter's
+    /// instructions, none of which a covered block contains. A block naming BX or BLX
+    /// register owns the T-bit effect of its branch: the context carries no T bit, and it
+    /// carries no exception-return fault state.
+    ///
+    /// The block is over when this returns: an interrupt line that fired during it, a flash
+    /// operation queued before it, and any due device tick are the next `step`'s, exactly as
+    /// they would be after an interpreter block, because the guard let nothing of the kind
+    /// come due inside the block.
+    pub fn block_exit(&mut self, context: BlockContext, instructions: u64, cycles: u32) {
+        self.processor.r0_12 = context.r;
+        // The banked write lands in the bank CONTROL.SPSEL has in use at exit. A covered
+        // block contains nothing that changes CONTROL — MSR and CPS writes belong to M2 —
+        // so for a real block this is the bank `block_enter` read. No assert pins that
+        // equality: `block_exit_writes_the_stack_pointer_to_the_bank_now_in_use` switches
+        // the bank between the two calls on purpose, to show the write follows the bank in
+        // use rather than one fixed bank.
+        self.processor.set_r(Reg::SP, context.sp);
+        self.processor.lr = context.lr;
+        self.processor.set_pc(context.pc);
+        let flags = u32::from(context.n) << 31
+            | u32::from(context.z) << 30
+            | u32::from(context.c) << 29
+            | u32::from(context.v) << 28;
+        self.processor.psr.value = self.processor.psr.value & !0xF000_0000 | flags;
+        self.processor.instruction_count += instructions;
+        self.processor.catch_up_counters(cycles);
+        self.pc.set(context.pc);
+        self.clock.set(self.processor.cycle_count);
+    }
+
+    /// Fetches and decodes up to `max` instructions from the pc without executing anything:
+    /// the walk the block builder in `cmm2-jit` reads through this `Cpu` boundary, since the
+    /// core's own decoder stays behind it. Each halfword's address is checked against the map
+    /// and against the core's own windows before its read is issued, so a fetch that would
+    /// trace to a device, record as unmapped, or disturb a core register ends the walk
+    /// instead — refused, and never half-fetched. Clean ground is the flash and the
+    /// `MemoryMap`'s RAM regions; the DTCM is refused although it reads cleanly, for the
+    /// staleness reason in section 8 of the M1 plan.
+    pub fn plan_block(&mut self, max: usize) -> BlockPlan {
+        let mut code = Vec::new();
+        let mut addr = self.processor.get_pc();
+        while code.len() < max {
+            if let Err(window) = self.fetch_clean(addr) {
+                return BlockPlan {
+                    code,
+                    stop: PlanStop::Refused { addr, window },
+                };
+            }
+            let low = self.fetch_half(addr);
+            let (code_word, size) = if is_thumb32(low) {
+                let next = addr.wrapping_add(2);
+                if let Err(window) = self.fetch_clean(next) {
+                    return BlockPlan {
+                        code,
+                        stop: PlanStop::Refused { addr: next, window },
+                    };
+                }
+                let high = self.fetch_half(next);
+                (
+                    ThumbCode::Thumb32 {
+                        opcode: (u32::from(low) << 16) | u32::from(high),
+                    },
+                    4,
+                )
+            } else {
+                (ThumbCode::Thumb16 { opcode: low }, 2)
+            };
+            let instruction = self.processor.decode(code_word);
+            code.push((addr, GuestInstr(instruction)));
+            addr = addr.wrapping_add(size);
+        }
+        BlockPlan {
+            code,
+            stop: PlanStop::Cap,
+        }
+    }
+
+    /// Whether the halfword at `addr` may be fetched without a trace, a log record or a core
+    /// register's side channel: the whole halfword inside the core's flash, or inside one
+    /// `MemoryMap` region. This is the check before the read; it reads nothing itself.
+    fn fetch_clean(&self, addr: u32) -> Result<(), PlanWindow> {
+        let last = addr.checked_add(1).ok_or(PlanWindow::Unmapped)?;
+        if addr >= FLASH_BASE && last < FLASH_BASE + (FLASH_SIZE as u32) {
+            return Ok(());
+        }
+        if addr >= DTCM_BASE && last < DTCM_BASE + (DTCM_SIZE as u32) {
+            return Err(PlanWindow::Dtcm);
+        }
+        let memory = self.memory.borrow();
+        if memory.holds_halfword(addr) {
+            return Ok(());
+        }
+        // Past a window's own end is the fallback's, past that a core register or nothing.
+        if memory.window_holds(addr) || core_register(addr) || core_register(last) {
+            return Err(PlanWindow::Device);
+        }
+        Err(PlanWindow::Unmapped)
+    }
+
+    /// The halfword at an address `fetch_clean` passed: flash from the core's own array, RAM
+    /// through the map's whole-read arm. A clean address cannot fault; an `Err` here means the
+    /// check and the read came apart, and that is a bug, not a guest condition.
+    fn fetch_half(&mut self, addr: u32) -> u16 {
+        self.processor
+            .read16(addr)
+            .expect("a checked-clean fetch does not fault")
     }
 
     /// Reads a word as the core would: flash and DTCM are the core's own, the rest comes from

@@ -37,10 +37,10 @@ impl Clock {
         self.wake.set(Some(earliest));
     }
 
-    /// The cycle of the earliest wake asked for, for the tests that run a device the way the
-    /// CPU does.
-    #[cfg(test)]
-    pub(crate) fn next_wake(&self) -> Option<u64> {
+    /// The cycle of the earliest wake asked for, or `None` while nothing has. This is the cell
+    /// `take_due` consumes: the view the JIT's guard reads to keep a translated block ahead of
+    /// it, and the tests that run a device the way the CPU does.
+    pub fn next_wake(&self) -> Option<u64> {
         self.wake.get()
     }
 
@@ -96,6 +96,21 @@ mod tests {
         // The later ones were folded into it: devices ask again from their tick.
         clock.set(300);
         assert!(!clock.take_due());
+    }
+
+    #[test]
+    fn the_wake_view_is_what_take_due_consumes() {
+        let clock = Clock::new();
+        assert_eq!(clock.next_wake(), None);
+        clock.wake_at(200);
+        clock.wake_at(100);
+        assert_eq!(clock.next_wake(), Some(100));
+        clock.set(99);
+        assert!(!clock.take_due());
+        assert_eq!(clock.next_wake(), Some(100));
+        clock.set(100);
+        assert!(clock.take_due());
+        assert_eq!(clock.next_wake(), None);
     }
 
     #[test]
