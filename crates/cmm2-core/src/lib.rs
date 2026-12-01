@@ -34,8 +34,8 @@ mod usb_keyboard;
 pub use clock::{CORE_HZ, Clock};
 pub use console::Console;
 pub use cpu::{
-    Cpu, CpuError, ExecutionStrategy, Fault, Interpreter, NoLayout, PersistentError,
-    PersistentSizeError, Stop,
+    BlockContext, BlockPlan, Cpu, CpuError, ExecutionStrategy, Fault, GuardFacts, GuestInstr,
+    Interpreter, NoLayout, PersistentError, PersistentSizeError, PlanStop, PlanWindow, Stop,
 };
 pub use display::{Frame, FrameError};
 pub use ds3231::{Ds3231Slot, FixedClock, HostClock, HostNow, HostTime, OffsetError, STATE_SIZE};

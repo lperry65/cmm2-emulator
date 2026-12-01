@@ -23,6 +23,10 @@ const SP: u32 = 0x2000_8000;
 
 // Thumb code assembled with binutils, as halfwords.
 const ARITH: [u16; 3] = [0x2005, 0x3002, 0xE7FE]; // movs r0,#5; adds r0,#2; b .
+// movs r0,#0xff; adds r0,#1; b . — the value wraps the byte to 0x100 and no flag is set:
+// C is the carry out of bit 31, and 255+1 does not reach it. The test below uses it for
+// value transport; the four flags have their own transport tests.
+const CARRY: [u16; 3] = [0x20FF, 0x3001, 0xE7FE];
 const SPIN: [u16; 2] = [0x3401, 0xE7FD]; // adds r4,#1; b .-2
 // Stores 0xCAFEF00D to AXI SRAM, SDRAM and DTCM, then loads it back from DTCM into r4.
 const STORES: [u16; 12] = [
@@ -99,10 +103,56 @@ struct Counting {
 }
 
 impl ExecutionStrategy for Counting {
-    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+    fn run_block(&mut self, cpu: &mut Cpu, _budget: u64, _stop_at: Option<u32>) -> Option<Fault> {
         self.calls += 1;
         cpu.step()
     }
+}
+
+// Records what the loop hands each block. A native block that ran past the remaining budget
+// or `stop_at` would move a harness comparison point, so the loop must pass both in.
+struct Recorder {
+    blocks: Vec<(u64, Option<u32>)>,
+}
+
+impl ExecutionStrategy for Recorder {
+    fn run_block(&mut self, cpu: &mut Cpu, budget: u64, stop_at: Option<u32>) -> Option<Fault> {
+        self.blocks.push((budget, stop_at));
+        cpu.step()
+    }
+}
+
+#[test]
+fn the_run_loop_hands_each_block_the_remaining_budget() {
+    let mut cpu = cpu(&THREE);
+    let mut recorder = Recorder { blocks: Vec::new() };
+    assert_eq!(
+        cpu.run_until_with(5, None, &mut recorder),
+        Stop::InstructionLimit
+    );
+    let budgets: Vec<u64> = recorder.blocks.iter().map(|(budget, _)| *budget).collect();
+    assert_eq!(budgets, [5, 4, 3, 2, 1]);
+    assert!(
+        recorder.blocks.iter().all(|(_, stop_at)| stop_at.is_none()),
+        "{:?}",
+        recorder.blocks
+    );
+}
+
+#[test]
+fn the_run_loop_hands_each_block_the_stop_address() {
+    let mut cpu = cpu(&THREE);
+    let mut recorder = Recorder { blocks: Vec::new() };
+    assert_eq!(
+        cpu.run_until_with(100, Some(CODE + 4), &mut recorder),
+        Stop::Address(CODE + 4)
+    );
+    // The loop still checks the address between blocks, so the block that would run at the
+    // address is never asked for, and every block is handed the address to stop at.
+    assert_eq!(
+        recorder.blocks,
+        [(100, Some(CODE + 4)), (99, Some(CODE + 4))]
+    );
 }
 
 // The default run must keep the interpreter's own figures, not merely agree with another run of
@@ -1082,6 +1132,538 @@ impl crate::Peripheral for Ticking {
     fn tick(&mut self) {
         self.0.set(self.0.get() + 1);
     }
+}
+
+// The generation counter, which the JIT's block cache compares: it must move when the guest
+// writes through the map, and when the CPU itself changes flash in `apply`, whose writes go
+// into the core's own array that the map never sees.
+
+// —— Block enter/exit hand-off (M1): the JIT copies the registers and flags out with
+// `block_enter`, runs its block over that context, and puts them back with `block_exit`, which
+// adds the counts and charges the cycles. The round-trip must leave the machine where
+// per-instruction stepping leaves it; these tests pin the transport, and the encoding sweep of
+// the plan pins what a real block computes into the context.
+
+#[test]
+fn block_enter_reads_the_machine_a_stepping_machine_shows() {
+    let mut stepped = cpu(&ARITH);
+    let mut entered = cpu(&ARITH);
+    let context = entered.block_enter();
+    assert_eq!(context.pc, stepped.pc());
+    assert_eq!(context.sp, stepped.sp());
+    assert_eq!(context.lr, 0);
+    assert_eq!(context.r, [0; 13]);
+    // The flags as the stepping machine's own xPSR shows them.
+    let psr = stepped.processor.psr.value;
+    assert_eq!(context.n, psr >> 31 & 1 == 1);
+    assert_eq!(context.z, psr >> 30 & 1 == 1);
+    assert_eq!(context.c, psr >> 29 & 1 == 1);
+    assert_eq!(context.v, psr >> 28 & 1 == 1);
+    // The guard facts are the same reads the individual views give.
+    assert_eq!(context.guard.it_state, entered.it_state());
+    assert_eq!(
+        context.guard.pending_exception_count,
+        entered.pending_exception_count()
+    );
+    assert_eq!(context.guard.irq_line_waiting, entered.irq_line_waiting());
+    assert_eq!(context.guard.sleeping, entered.is_sleeping());
+    assert_eq!(context.guard.locked_up, entered.is_locked_up());
+    assert_eq!(
+        context.guard.handler_mode,
+        entered.mask_state().handler_mode
+    );
+    assert_eq!(
+        context.guard.cycles_to_systick_expiry,
+        entered.cycles_to_systick_expiry()
+    );
+    assert_eq!(context.guard.next_wake, entered.next_wake());
+    assert_eq!(context.guard.generation, entered.code_generation());
+}
+
+#[test]
+fn a_block_that_did_the_work_of_stepping_leaves_the_state_stepping_leaves() {
+    // The machine under "translated code": run `CARRY` as a block — the work of the two
+    // instructions done in the context, the outcome written back in one `block_exit`.
+    let mut reference = cpu(&CARRY);
+    let mut translated = cpu(&CARRY);
+    let mut context = translated.block_enter();
+    reference.run(2); // movs r0,#0xff; adds r0,#1
+    let cycles = reference.cycle_count();
+    context.r[0] = 0x100;
+    context.pc += 4;
+    let psr = reference.processor.psr.value;
+    context.n = psr >> 31 & 1 == 1;
+    context.z = psr >> 30 & 1 == 1;
+    context.c = psr >> 29 & 1 == 1;
+    context.v = psr >> 28 & 1 == 1;
+    translated.block_exit(context, 2, cycles as u32);
+
+    for n in 0..15 {
+        assert_eq!(translated.reg(n), reference.reg(n), "r{n}");
+    }
+    assert_eq!(translated.pc(), reference.pc());
+    assert_eq!(translated.sp(), reference.sp());
+    assert_eq!(
+        translated.processor.psr.value, reference.processor.psr.value,
+        "xPSR"
+    );
+    assert_eq!(
+        translated.instruction_count(),
+        reference.instruction_count()
+    );
+    assert_eq!(translated.cycle_count(), reference.cycle_count());
+    // The hand-off leaves the pc cell at the block's next instruction and the clock at the
+    // cycle the block ended on: one instruction fresher than a finished run leaves it,
+    // because `step` sets the clock before each instruction it is about to run.
+    assert_eq!(translated.pc.get(), CODE + 4);
+    assert_eq!(translated.memory().clock().now(), translated.cycle_count());
+}
+
+#[test]
+fn block_exit_writes_the_context_back_over_what_ran_after_it() {
+    let mut cpu = cpu(&ARITH);
+    let context = cpu.block_enter();
+    cpu.run(2);
+    assert_eq!(cpu.reg(0), 7);
+    // Writing the entry context back with no counts restores what the block fields held at
+    // entry. It is not a rewind: the counters it already added stay, exactly as they would
+    // stay for a block that exits after them.
+    cpu.block_exit(context, 0, 0);
+    assert_eq!(cpu.reg(0), 0);
+    assert_eq!(cpu.pc(), CODE);
+    assert_eq!(cpu.instruction_count(), 2);
+    assert_eq!(cpu.processor.psr.value & 0xF000_0000, 0);
+}
+
+#[test]
+fn block_exit_raises_the_flags_the_machine_did_not_have() {
+    // Flag transport in the set direction, with a machine whose flags are verifiably zero:
+    // CARRY leaves none behind, because 255+1 carries out of no bit 31. N and C arrive on
+    // the context alone, through `block_exit`, with no instruction setting them.
+    let mut cpu = cpu(&CARRY);
+    cpu.run(2);
+    assert_eq!(cpu.processor.psr.value & 0xF000_0000, 0);
+    let mut context = cpu.block_enter();
+    context.n = true;
+    context.c = true;
+    cpu.block_exit(context, 0, 0);
+    assert_eq!(cpu.processor.psr.value & 0xF000_0000, 0xA000_0000);
+}
+
+#[test]
+fn block_exit_clears_the_flags_a_block_leaves_behind() {
+    // And in the clear direction, which only a machine with a flag already up can show:
+    // `movs r0,#0` sets Z. The context drops Z and raises N and V; the write-back must
+    // clear the machine's Z, which is what masking the old bits before the packing is for.
+    let mut cpu = cpu(&[0x2000, 0xE7FE]); // movs r0,#0; b .
+    cpu.run(1);
+    assert_eq!(cpu.processor.psr.value & 0xF000_0000, 0x4000_0000);
+    let mut context = cpu.block_enter();
+    context.n = true;
+    context.z = false;
+    context.v = true;
+    cpu.block_exit(context, 0, 0);
+    assert_eq!(
+        cpu.processor.psr.value & 0xF000_0000,
+        0x9000_0000, // N=1, Z=0, C=0, V=1
+        "the machine's Z survived the write-back"
+    );
+}
+
+#[test]
+fn block_exit_writes_the_stack_pointer_to_the_bank_now_in_use() {
+    // `movs r1,#2; msr control,r1` switches the active stack pointer bank to the PSP, which
+    // reset left at zero (this fork's `cps` moves PRIMASK and FAULTMASK, never the SP bank;
+    // the encoding is the one zmu's own decoder test names). The hand-off reads and writes
+    // the bank in use, not one bank fixed.
+    let mut cpu = cpu(&[0x2102, 0xF381, 0x8814, 0xE7FE]);
+    let context = cpu.block_enter();
+    assert_eq!(context.sp, SP); // the MSP, which reset made the active bank
+    cpu.run(2);
+    assert_eq!(cpu.reg(13), 0); // the PSP, active now
+    cpu.block_exit(context, 0, 0);
+    assert_eq!(cpu.reg(13), SP); // written back into the bank now in use
+}
+
+#[test]
+fn the_cpu_reads_the_map_generation() {
+    let cpu = cpu(&SPIN);
+    assert_eq!(cpu.code_generation(), 0);
+    cpu.memory().write32(0x2400_0000, 1);
+    assert_eq!(cpu.code_generation(), 1);
+}
+
+#[test]
+fn instructions_that_store_nothing_do_not_move_the_generation() {
+    // A run of the spin loop: many blocks, no writes, so a cached block stays cached.
+    let mut cpu = cpu(&SPIN);
+    cpu.run(100);
+    assert_eq!(cpu.instruction_count(), 100);
+    assert_eq!(cpu.code_generation(), 0);
+}
+
+#[test]
+fn guest_stores_move_the_generation_as_seen_from_the_cpu() {
+    let code: Vec<u16> = [&STORES[..], &STORES_POOL[..]].concat();
+    let mut cpu = cpu(&code);
+    cpu.run(20);
+    // Second route: the stores landed.
+    assert_eq!(cpu.memory().read32(0x2400_0000), 0xCAFE_F00D);
+    // The two stores into `MemoryMap` regions bump it. The store into DTCM does not: the core
+    // keeps that window itself, which is why section 8 of the M1 plan refuses DTCM blocks
+    // outright instead of trusting a counter here.
+    assert_eq!(cpu.code_generation(), 2);
+}
+
+#[test]
+fn an_applied_flash_erase_moves_the_generation() {
+    let mut cpu = cpu(&SPIN);
+    cpu.processor
+        .write32(FLASH_WORD, 0)
+        .expect("flash takes a word");
+    let before = cpu.code_generation();
+    cpu.memory().flash_ops().erase(FLASH_WORD, 0x2_0000);
+    cpu.step();
+    // Second route: the erase landed in the core's own array.
+    assert_eq!(cpu.read32(FLASH_WORD), 0xFFFF_FFFF);
+    assert_eq!(cpu.code_generation(), before + 1);
+}
+
+// —— Guard views (M1): the facts section 4 of the M1 plan reads at block entry. Each is
+// pinned against a second route: the state the fact decides, read by the machinery that acts
+// on it, not through the view itself.
+
+const NOPS: [u16; 9] = [
+    0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xBF00, 0xE7FE,
+];
+
+#[test]
+fn the_it_state_view_is_nonzero_only_while_an_it_block_runs() {
+    // Second route: the conditional effects the IT state gives, from the existing `ite eq`
+    // program — `movs r4,#1` runs and `movs r5,#2` is skipped, and the state drains itself.
+    let mut cpu = it_block_cpu();
+    assert_eq!(cpu.it_state(), 0);
+    for _ in 0..6 {
+        cpu.step(); // ...up to and including the `ite eq`
+    }
+    assert_ne!(
+        cpu.it_state(),
+        0,
+        "the guard must refuse a block under an IT block"
+    );
+    cpu.step();
+    cpu.step();
+    assert_eq!(cpu.reg(4), 1);
+    assert_eq!(cpu.reg(5), 0);
+    assert_eq!(cpu.it_state(), 0);
+}
+
+#[test]
+fn the_pending_count_view_counts_the_exception_the_core_is_about_to_take() {
+    let mut cpu = with_handler(&ENABLE_AND_COUNT);
+    cpu.run(20);
+    assert_eq!(cpu.pending_exception_count(), 0);
+    cpu.irqs().raise(5);
+    cpu.step(); // the line goes to the NVIC, and the exception pends
+    assert_eq!(cpu.pending_exception_count(), 1);
+    // Second route: the pending bit in the NVIC itself.
+    assert_ne!(cpu.processor.nvic_read_ispr(0) & (1 << 5), 0);
+    cpu.step(); // the exception is taken
+    assert_eq!(cpu.pending_exception_count(), 0);
+    cpu.run(50);
+    assert_eq!(cpu.memory().read32(0x2400_0000), 1); // the handler ran
+}
+
+#[test]
+fn the_irq_view_says_waiting_until_the_line_reaches_the_nvic() {
+    let mut cpu = with_handler(&SPIN);
+    assert!(!cpu.irq_line_waiting());
+    cpu.irqs().raise(5);
+    assert!(cpu.irq_line_waiting());
+    cpu.step(); // the line is taken and handed on
+    assert!(!cpu.irq_line_waiting());
+    // Second route: the line reached the NVIC's pending bits...
+    assert_ne!(cpu.processor.nvic_read_ispr(0) & (1 << 5), 0);
+    // ...and this machine has not enabled it, so it stays there and the handler never runs.
+    cpu.run(50);
+    assert_eq!(cpu.memory().read32(0x2400_0000), 0);
+}
+
+#[test]
+fn the_sleeping_view_follows_wfi_and_the_wake_into_the_handler() {
+    // Enables IRQ 5, enables interrupts, waits for an interrupt, then spins.
+    let main = assemble(
+        &[
+            Load(0, 0),
+            Raw(0x2120), // movs r1,#0x20
+            Raw(0x6001), // str r1,[r0]
+            Raw(0xB662), // cpsie i
+            Raw(0xBF30), // wfi
+            Raw(SPIN_HERE),
+        ],
+        &[0xE000_E100],
+    );
+    let mut cpu = with_handler(&main);
+    cpu.run(4);
+    assert!(!cpu.is_sleeping());
+    cpu.step(); // wfi
+    assert!(cpu.is_sleeping());
+    cpu.irqs().raise(5);
+    cpu.step(); // the line reaches the NVIC
+    assert!(cpu.is_sleeping()); // the core wakes when it sees the pended exception, not before
+    cpu.step(); // the core wakes to take it
+    assert!(!cpu.is_sleeping());
+    cpu.run(50);
+    assert_eq!(cpu.memory().read32(0x2400_0000), 1); // second route: the handler ran
+}
+
+#[test]
+fn the_systick_expiry_view_agrees_with_the_per_cycle_loop() {
+    let mut cpu = cpu(&NOPS);
+    // The registers are set directly, as in `zmu_cortex_m`'s exports test: this is about the
+    // counter, not about the way the guest reaches the state.
+    cpu.processor.syst_rvr = 9;
+    cpu.processor.syst_cvr = 4;
+    cpu.processor.syst_csr = 1; // ENABLE, no TICKINT: expiry is what counts here
+    assert_eq!(cpu.cycles_to_systick_expiry(), Some(4));
+    // Second route: the interpreter's own per-cycle loop. Reaching zero raises COUNTFLAG —
+    // on the fourth cycle, no earlier and no later. A nop costs one cycle, so one step
+    // charges one cycle. The field is read directly, because a bus read of CSR clears the flag.
+    let start = cpu.cycle_count();
+    for charged in 1..=4u64 {
+        cpu.step();
+        assert_eq!(cpu.cycle_count() - start, charged, "one nop is one cycle");
+        assert_eq!(cpu.processor.syst_csr >> 16 & 1, u32::from(charged == 4));
+    }
+}
+
+#[test]
+fn the_systick_view_holds_while_the_counter_is_stopped() {
+    let mut cpu = cpu(&NOPS);
+    assert_eq!(cpu.cycles_to_systick_expiry(), None);
+    cpu.processor.syst_rvr = 9;
+    cpu.processor.syst_csr = 0b0010; // TICKINT without ENABLE: the counter runs nowhere
+    assert_eq!(cpu.cycles_to_systick_expiry(), None);
+}
+
+#[test]
+fn the_systick_view_refuses_a_counter_at_or_past_its_first_zero() {
+    let mut cpu = cpu(&NOPS);
+    // A counter at zero with a nonzero reload: the per-cycle loop's next zero is `reload + 1`
+    // cycles away, but section 4 of the M1 plan reads this as at expiry now, and the guard
+    // refuses. The refusal only costs an interpreter step; the direction that may never
+    // happen is permitting a block across an expiry.
+    cpu.processor.syst_rvr = 9;
+    cpu.processor.syst_cvr = 0;
+    cpu.processor.syst_csr = 1;
+    assert_eq!(cpu.cycles_to_systick_expiry(), Some(0));
+    // A reload of zero counts down to zero once and stays there, so once it is reached no
+    // native block runs while SysTick runs with that reload.
+    cpu.processor.syst_rvr = 0;
+    assert_eq!(cpu.cycles_to_systick_expiry(), Some(0));
+    // Above zero with that reload: still counting to its one zero.
+    cpu.processor.syst_cvr = 3;
+    assert_eq!(cpu.cycles_to_systick_expiry(), Some(3));
+}
+
+#[test]
+fn the_wake_view_shows_the_earliest_wake_until_the_tick_takes_it() {
+    let ticks = Rc::new(std::cell::Cell::new(0));
+    let mut memory = MemoryMap::new();
+    memory
+        .map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(ticks.clone())))
+        .unwrap();
+    memory.clock().wake_at(50);
+    let mut cpu = Cpu::new(&image(&SPIN, &[]), memory, Irqs::new()).unwrap();
+    while cpu.cycle_count() < 50 {
+        assert_eq!(cpu.next_wake(), Some(50));
+        assert_eq!(ticks.get(), 0);
+        cpu.step();
+    }
+    cpu.step(); // the wake comes due, and the CPU ticks the memory
+    // Second route: the tick `take_due` triggered, and the wake is consumed with it.
+    assert_eq!(ticks.get(), 1);
+    assert_eq!(cpu.next_wake(), None);
+}
+
+// —— Cpu::plan_block (M1): the fetch-and-classify walk the block builder reads. It decodes
+// without executing, and refuses before the read: a halfword outside flash and outside a
+// `MemoryMap` RAM region — a device window, unmapped space, or the DTCM the core owns — ends
+// the walk with no read issued at or past its address, so the device and unmapped logs stay
+// byte-unchanged.
+
+/// A machine with a `Ticking` window at `window_at` (which may abut a region's end) and a
+/// sink for the peripheral trace.
+fn windowed_cpu(window_at: u32) -> (Cpu, Rc<RefCell<Vec<PeripheralAccess>>>) {
+    let mut memory = MemoryMap::new();
+    memory
+        .map_peripheral(
+            window_at,
+            0x100,
+            Box::new(Ticking(Rc::new(std::cell::Cell::new(0)))),
+        )
+        .unwrap();
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let sink = log.clone();
+    memory.set_peripheral_trace(Some(Box::new(move |access| {
+        sink.borrow_mut().push(*access)
+    })));
+    let cpu = Cpu::new(&image(&SPIN, &[]), memory, Irqs::new()).unwrap();
+    (cpu, log)
+}
+
+#[test]
+fn the_plan_walk_agrees_with_the_disassembly_walk() {
+    // Second route: `run_traced`'s disassembly walk over the same bytes, with its own fetch
+    // and decode per instruction. The program mixes 32-bit and 16-bit forms, so the walk's
+    // addresses pin the widths too.
+    let code: Vec<u16> = [&STORES[..], &STORES_POOL[..]].concat();
+    let mut planned = cpu(&code);
+    let plan = planned.plan_block(9);
+    assert!(matches!(plan.stop, PlanStop::Cap), "{:?}", plan.stop);
+    let mut traced = cpu(&code);
+    let mut seen = Vec::new();
+    traced.run_traced(9, None, |pc, text| seen.push((pc, text.to_string())));
+    let walked: Vec<(u32, String)> = plan
+        .code
+        .iter()
+        .map(|(addr, instruction)| (*addr, instruction.to_string()))
+        .collect();
+    assert_eq!(walked, seen);
+    // The walk fetched and decoded; it executed nothing and charged nothing.
+    assert_eq!(planned.instruction_count(), 0);
+    assert_eq!(planned.cycle_count(), 0);
+    assert_eq!(planned.pc(), CODE);
+}
+
+#[test]
+fn the_cap_ends_a_plan_and_zero_asks_for_nothing() {
+    let mut cpu = cpu(&THREE);
+    let plan = cpu.plan_block(2);
+    assert_eq!(plan.code.len(), 2);
+    assert!(matches!(plan.stop, PlanStop::Cap));
+    let empty = cpu.plan_block(0);
+    assert!(empty.code.is_empty());
+    assert!(matches!(empty.stop, PlanStop::Cap));
+    assert_eq!(cpu.instruction_count(), 0);
+}
+
+#[test]
+fn a_plan_refuses_a_pc_inside_a_device_window_without_reading_it() {
+    let (mut cpu, log) = windowed_cpu(0x5000_0000);
+    cpu.processor_mut().set_pc(0x5000_0000);
+    let plan = cpu.plan_block(8);
+    assert!(plan.code.is_empty());
+    assert_eq!(
+        plan.stop,
+        PlanStop::Refused {
+            addr: 0x5000_0000,
+            window: PlanWindow::Device
+        }
+    );
+    // Second route: the two logs a fetch there would have written. A describing fetch at the
+    // same address does trace the device, which shows the sink is live and the plan's refusal
+    // was a refusal before the read.
+    assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+    assert!(cpu.memory().take_unmapped().is_empty());
+    cpu.describe_next();
+    assert_eq!(log.borrow().len(), 1);
+}
+
+#[test]
+fn a_plan_refuses_unmapped_space_without_logging_it() {
+    let mut cpu = cpu(&SPIN);
+    cpu.processor_mut().set_pc(0x6000_0000);
+    let plan = cpu.plan_block(8);
+    assert!(plan.code.is_empty());
+    assert_eq!(
+        plan.stop,
+        PlanStop::Refused {
+            addr: 0x6000_0000,
+            window: PlanWindow::Unmapped
+        }
+    );
+    // Second route: the unmapped log a fetch there would have written, taken from
+    // `describe_next` at the same address once the plan has left the log byte-unchanged.
+    assert!(cpu.memory().take_unmapped().is_empty());
+    cpu.describe_next();
+    assert_eq!(
+        cpu.memory().take_unmapped(),
+        [UnmappedAccess {
+            addr: 0x6000_0000,
+            size: 2,
+            kind: AccessKind::Read,
+            pc: 0,
+        }]
+    );
+}
+
+#[test]
+fn a_plan_walks_a_ram_region_and_refuses_at_the_window_its_end_runs_into() {
+    let window_at = 0x2408_0000; // the end of AXI SRAM
+    let (mut cpu, log) = windowed_cpu(window_at);
+    // Two nops, then the first halfword of a 32-bit instruction at the region's last
+    // halfword: its second halfword would sit in the window.
+    let load_at = window_at - 6;
+    cpu.memory()
+        .load(load_at, &[0x00, 0xBF, 0x00, 0xBF, 0x4F, 0xF0])
+        .unwrap();
+    cpu.processor_mut().set_pc(load_at);
+    let plan = cpu.plan_block(10);
+    let addrs: Vec<u32> = plan.code.iter().map(|(addr, _)| *addr).collect();
+    assert_eq!(addrs, [load_at, load_at + 2]);
+    // The halfword of the third instruction is refused, and the instruction itself is not in
+    // the plan: a block is refused, never half-fetched.
+    assert_eq!(
+        plan.stop,
+        PlanStop::Refused {
+            addr: window_at,
+            window: PlanWindow::Device
+        }
+    );
+    // The device saw nothing, and the unmapped log stayed empty.
+    assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+    assert!(cpu.memory().take_unmapped().is_empty());
+}
+
+#[test]
+fn a_plan_refuses_the_dtcm_window() {
+    // The DTCM is the core's own window: a guest fetch there reads cleanly, so the refusal
+    // is not about the read — section 8 of the M1 plan keeps DTCM blocks out of any cache
+    // because no generation counter witnesses stores to it.
+    let mut cpu = cpu(&SPIN);
+    cpu.processor_mut().set_pc(crate::DTCM_BASE);
+    let plan = cpu.plan_block(8);
+    assert!(plan.code.is_empty());
+    assert_eq!(
+        plan.stop,
+        PlanStop::Refused {
+            addr: crate::DTCM_BASE,
+            window: PlanWindow::Dtcm
+        }
+    );
+}
+
+#[test]
+fn a_plan_refuses_a_core_register_before_its_read_side_effect() {
+    // SysTick's CSR clears COUNTFLAG when the bus reads it. The plan must refuse the address
+    // without issuing that read, and the flag still standing is the proof.
+    let mut cpu = cpu(&SPIN);
+    cpu.processor.syst_csr |= 1 << 16;
+    cpu.processor_mut().set_pc(0xE000_E010);
+    let plan = cpu.plan_block(8);
+    assert_eq!(
+        plan.stop,
+        PlanStop::Refused {
+            addr: 0xE000_E010,
+            window: PlanWindow::Device
+        }
+    );
+    assert_ne!(
+        cpu.processor.syst_csr & (1 << 16),
+        0,
+        "the plan read the CSR"
+    );
 }
 
 #[test]

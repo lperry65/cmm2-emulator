@@ -130,6 +130,16 @@ pub struct MemoryMap {
     trace: Option<Trace>,
     unmapped: Vec<UnmappedAccess>,
     dropped: u64,
+    /// Counts every write this map takes and every flash change the CPU applies, so a
+    /// translated block can tell whether bytes it was built from may have changed. Bumped at
+    /// the entry of `write_bytes` and of `load`, before any byte lands: device-window writes
+    /// bump it too, and that over-invalidation is safe, because invalidation only ever drops
+    /// cached blocks and a spurious drop costs a re-translation. What it may not miss is a
+    /// write to a region a block was fetched from; a write arm that skipped the bump would
+    /// leave a stale block. The flash and the DTCM are the core's own windows and the map
+    /// never sees a store to them, so the CPU bumps here in `Cpu::apply`, and section 8 of the
+    /// M1 plan keeps DTCM blocks out of any cache.
+    generation: Cell<u64>,
     pc: Rc<Cell<u32>>,
     flash_ops: FlashOps,
     clock: Clock,
@@ -164,6 +174,7 @@ impl MemoryMap {
             trace: None,
             unmapped: Vec::new(),
             dropped: 0,
+            generation: Cell::new(0),
             pc: Rc::new(Cell::new(0)),
             flash_ops: FlashOps::new(),
             usb_port: UsbPort::new(clock.clone()),
@@ -347,8 +358,13 @@ impl MemoryMap {
     }
 
     /// Copies `bytes` to `addr`. Stops at the first unmapped byte, so the bytes before it
-    /// have already been copied.
+    /// have already been copied. A load is how settings and persistent state land in RAM, and
+    /// it moves the generation before any byte lands: bytes copied before a refusal can stale
+    /// a cached block, and a refusal alone, which copies nothing, at worst drops one.
     pub fn load(&mut self, addr: u32, bytes: &[u8]) -> Result<(), MemoryError> {
+        if !bytes.is_empty() {
+            self.bump_generation();
+        }
         let mut addr = addr;
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -374,12 +390,45 @@ impl MemoryMap {
         self.dropped
     }
 
+    /// The current write generation, for the CPU's read-only view and the JIT's block cache.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// Moves the generation. The CPU calls this for the flash changes it applies itself, which
+    /// go into the core's own array and never reach `write_bytes`.
+    pub(crate) fn bump_generation(&self) {
+        self.generation.set(self.generation.get() + 1);
+    }
+
     /// The region holding `addr` and the offset into it.
     fn locate(&self, addr: u32) -> Option<(usize, usize)> {
         self.regions.iter().enumerate().find_map(|(i, r)| {
             let offset = addr.checked_sub(r.base)? as usize;
             (offset < r.data.len()).then_some((i, offset))
         })
+    }
+
+    /// Whether one region holds both bytes at `addr`: a halfword read there takes the whole
+    /// read and never a device, a log record, or the byte-by-byte fallback. This is the
+    /// check `Cpu::plan_block` makes before it fetches.
+    pub(crate) fn holds_halfword(&self, addr: u32) -> bool {
+        self.locate(addr)
+            .is_some_and(|(region, offset)| offset + 2 <= self.regions[region].data.len())
+    }
+
+    /// Whether one window or fallback holds both bytes at `addr`, so a halfword read there
+    /// would reach a device and its trace. A halfword straddling a window's own end is not
+    /// served by that window, and if no fallback holds it whole the map assembles the read
+    /// byte by byte and logs one unmapped record;
+    /// either way the read is not clean, and the caller refuses it.
+    pub(crate) fn window_holds(&self, addr: u32) -> bool {
+        let holds = |w: &Window| {
+            let offset = addr.checked_sub(w.base)?;
+            (u64::from(offset) + 2 <= u64::from(w.size)).then_some(offset)
+        };
+        self.windows.iter().any(|w| holds(w).is_some())
+            || self.fallbacks.iter().any(|w| holds(w).is_some())
     }
 
     /// The device whose window holds all `size` bytes at `addr`, and the offset into it: a
@@ -446,8 +495,11 @@ impl MemoryMap {
         out
     }
 
-    /// `value` is only for the log; `bytes` is what is stored.
+    /// `value` is only for the log; `bytes` is what is stored. Moves the generation at the
+    /// entry, before any byte lands, so every arm of it — the whole write to a region, the
+    /// device window, and the partly unmapped byte loop — is covered.
     fn write_bytes<const N: usize>(&mut self, addr: u32, bytes: [u8; N], value: u32) {
+        self.bump_generation();
         if let Some((region, offset)) = self.locate(addr)
             && let Some(dst) = self.regions[region].data.get_mut(offset..offset + N)
         {

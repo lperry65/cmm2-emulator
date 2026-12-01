@@ -36,6 +36,12 @@ impl Irqs {
         *self.shared.pending.borrow_mut() = [0; 8];
     }
 
+    /// Whether any line is pending. The CPU's guard view: a waiting line means the next
+    /// instruction must not run translated, because `take` hands it to the controller there.
+    pub(crate) fn waiting(&self) -> bool {
+        self.shared.any.get()
+    }
+
     /// Returns and clears the pending bits, one word per 32 lines.
     pub(crate) fn take(&self) -> Option<[u32; 8]> {
         if !self.shared.any.replace(false) {

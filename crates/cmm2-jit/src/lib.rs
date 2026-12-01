@@ -16,7 +16,7 @@ use cmm2_core::{Cpu, ExecutionStrategy, Fault};
 pub struct Stub;
 
 impl ExecutionStrategy for Stub {
-    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+    fn run_block(&mut self, cpu: &mut Cpu, _budget: u64, _stop_at: Option<u32>) -> Option<Fault> {
         cpu.step()
     }
 }

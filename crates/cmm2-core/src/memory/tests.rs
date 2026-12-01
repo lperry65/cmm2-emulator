@@ -894,3 +894,133 @@ fn tick_reaches_windows_and_fallbacks() {
     m.tick();
     assert_eq!(ticks.get(), 2);
 }
+
+// The generation counter: the one number a translated block's cache compares to know whether a
+// byte it translated may have changed. It counts every write that reaches the map, on every
+// arm of `write_bytes` and in `load`, whatever the address is.
+
+/// The first region's first and last address, and the word that fills it, so a bump is only
+/// ever read next to a byte that really changed.
+fn bump_targets() -> [u32; 2] {
+    let spec = region("AXI SRAM");
+    [spec.base, spec.base + (spec.size as u32 - 4)]
+}
+
+#[test]
+fn a_new_map_has_the_first_generation() {
+    assert_eq!(MemoryMap::new().generation(), 0);
+}
+
+#[test]
+fn every_ram_write_moves_the_generation() {
+    let [first, last] = bump_targets();
+    let mut m = MemoryMap::new();
+    let mut expected = 0;
+    for (addr, value) in [
+        (first, 0xA5u32),
+        (first + 1, 0x5A),
+        (first + 2, 0xBEEF),
+        (last - 1, 0xCAFE),
+        (last, 0xDEAD_BEEF),
+    ] {
+        // All five words lie wholly inside the region, so each takes the fast copy arm —
+        // which asks no alignment.
+        m.write32(addr, value);
+        expected += 1;
+        assert_eq!(m.generation(), expected, "{addr:#010x}");
+    }
+    m.write8(first, 1);
+    m.write16(first, 2);
+    assert_eq!(m.generation(), expected + 2);
+    // The byte-by-byte arm, reached when a write runs off the end of a region: a word
+    // starting two bytes before its end. Two bytes land, one unmapped record is logged,
+    // and the entry bump counts the write once, like every other.
+    m.write32(last + 2, 0xFFFF_FFFF);
+    assert_eq!(m.generation(), expected + 3);
+    assert_eq!(m.read8(last + 2), 0xFF);
+    assert_eq!(m.read8(last + 3), 0xFF);
+    assert_eq!(m.take_unmapped().len(), 1);
+}
+
+#[test]
+fn a_write_that_lands_nowhere_still_moves_the_generation() {
+    let mut m = MemoryMap::new();
+    // Both words wholly unmapped: no byte of either lands anywhere, and a translated block
+    // cannot have been built from bytes a write here could change. Refusing to count them
+    // would need the counting to be exact; counting them is the rule that cannot go stale.
+    m.write32(0x6000_0000, 1);
+    m.write32(0x6000_FFFC, 1);
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.take_unmapped().len(), 2);
+}
+
+#[test]
+fn a_device_write_moves_the_generation_too() {
+    // A device write cannot change code, so this over-invalidation is the safe direction: a
+    // spurious drop costs a re-translation and no correctness.
+    let ticks = Rc::new(Cell::new(0));
+    let mut m = MemoryMap::new();
+    m.map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(ticks.clone())))
+        .unwrap();
+    m.write32(0x5000_0004, 7);
+    assert_eq!(m.generation(), 1);
+}
+
+#[test]
+fn reads_never_move_the_generation() {
+    let [first, _] = bump_targets();
+    let mut m = MemoryMap::new();
+    m.write32(first, 9);
+    let generation = m.generation();
+    assert_eq!(m.read32(first), 9);
+    assert_eq!(m.read16(first + 2), 0);
+    assert_eq!(m.read8(first + 3), 0);
+    assert_eq!(m.read32(0x6000_0000), 0);
+    m.map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(Rc::new(Cell::new(0)))))
+        .unwrap();
+    assert_eq!(m.read32(0x5000_0000), 0);
+    assert_eq!(m.generation(), generation);
+}
+
+#[test]
+fn each_load_moves_the_generation_once() {
+    let mut m = MemoryMap::new();
+    // A settings or persistent load: two loads, each inside one region. The counter moves
+    // once per call, not once per region or per byte.
+    m.load(0x2400_0000, &[1u8; 8]).unwrap();
+    m.load(0x3000_0000, &[2u8; 8]).unwrap();
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.read32(0x2400_0000), 0x0101_0101);
+    assert_eq!(m.read32(0x3000_0000), 0x0202_0202);
+}
+
+#[test]
+fn a_refused_load_moves_the_generation_from_its_entry() {
+    let spec = region("AXI SRAM");
+    let mut m = MemoryMap::new();
+    let last = spec.base + spec.size as u32 - 4;
+    // Six bytes from four before the end: the last two are past the region, so the load is
+    // refused, and the four before it have already landed. The bump is taken at the entry,
+    // so the refused call counts whether bytes land or not; the only load that skips it is
+    // the empty one.
+    assert!(m.load(last, &[0xEEu8; 6]).is_err());
+    assert_eq!(m.read32(last), 0xEEEE_EEEE);
+    assert_eq!(m.generation(), 1);
+}
+
+#[test]
+fn an_empty_load_moves_nothing() {
+    let mut m = MemoryMap::new();
+    m.load(0x2400_0000, &[]).unwrap();
+    assert_eq!(m.generation(), 0);
+}
+
+#[test]
+fn a_reset_leaves_the_generation_and_the_ram_alone() {
+    let mut m = MemoryMap::new();
+    m.write32(0x2400_0000, 4);
+    let generation = m.generation();
+    m.reset_peripherals(ResetCause::Software);
+    assert_eq!(m.generation(), generation);
+    assert_eq!(m.read32(0x2400_0000), 4);
+}
