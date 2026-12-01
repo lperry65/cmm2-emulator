@@ -2247,3 +2247,446 @@ fn the_size_error_says_when_the_file_is_the_size_of_another_releases() {
     .to_string();
     assert!(!message.contains("another release"), "{message}");
 }
+
+// —— GuestInstr::shape (M1 slice C): the operation vocabulary the block builder classifies
+// against, and the SP/PC operand fact. These build the core's decoded forms directly — the
+// second route — so the mapping is pinned independently of any fetch.
+
+fn shape_of(instruction: Instruction) -> InstrShape {
+    GuestInstr(instruction).shape()
+}
+
+#[test]
+fn the_shape_map_names_every_operation_of_the_builders_vocabulary() {
+    use zmu_cortex_m::core::instruction::*;
+    let cases = [
+        (
+            Instruction::MOV_reg {
+                params: Reg2Params {
+                    rd: Reg::R0,
+                    rm: Reg::R1,
+                    setflags: SetFlags::False,
+                },
+                thumb32: false,
+            },
+            InstrOp::Mov,
+        ),
+        (
+            Instruction::MVN_imm {
+                params: RegImmCarryParams {
+                    rd: Reg::R2,
+                    imm32: Imm32Carry::NoCarry { imm32: 7 },
+                    setflags: SetFlags::False,
+                },
+            },
+            InstrOp::Mvn,
+        ),
+        (
+            Instruction::ADD_sp_reg {
+                params: Reg2ShiftParams {
+                    rd: Reg::R8,
+                    rm: Reg::R1,
+                    shift_t: SRType::LSL,
+                    shift_n: 0,
+                    setflags: SetFlags::NotInITBlock,
+                },
+                thumb32: false,
+            },
+            InstrOp::Add,
+        ),
+        (
+            Instruction::SUB_imm {
+                params: Reg2ImmParams {
+                    rd: Reg::SP,
+                    rn: Reg::SP,
+                    imm32: 8,
+                    setflags: SetFlags::False,
+                },
+                thumb32: false,
+            },
+            InstrOp::Sub,
+        ),
+        (
+            Instruction::RSB_imm {
+                params: Reg2ImmParams {
+                    rd: Reg::R0,
+                    rn: Reg::R0,
+                    imm32: 0,
+                    setflags: SetFlags::True,
+                },
+                thumb32: false,
+            },
+            InstrOp::Rsb,
+        ),
+        (
+            Instruction::ADC_imm {
+                params: Reg2ImmParams {
+                    rd: Reg::R1,
+                    rn: Reg::R2,
+                    imm32: 1,
+                    setflags: SetFlags::False,
+                },
+            },
+            InstrOp::Adc,
+        ),
+        (
+            Instruction::SBC_reg {
+                params: Reg3ShiftParams {
+                    rd: Reg::R10,
+                    rn: Reg::R10,
+                    rm: Reg::R10,
+                    shift_t: SRType::LSL,
+                    shift_n: 1,
+                    setflags: SetFlags::False,
+                },
+                thumb32: true,
+            },
+            InstrOp::Sbc,
+        ),
+        (
+            Instruction::AND_imm {
+                params: Reg2ImmCarryParams {
+                    rd: Reg::R0,
+                    rn: Reg::R1,
+                    imm32: Imm32Carry::Carry {
+                        imm32_c0: (1, false),
+                        imm32_c1: (1, true),
+                    },
+                    setflags: false,
+                },
+            },
+            InstrOp::And,
+        ),
+        (
+            Instruction::ORR_reg {
+                params: Reg3ShiftParams {
+                    rd: Reg::R0,
+                    rn: Reg::R1,
+                    rm: Reg::R2,
+                    shift_t: SRType::LSL,
+                    shift_n: 0,
+                    setflags: SetFlags::False,
+                },
+                thumb32: false,
+            },
+            InstrOp::Orr,
+        ),
+        (
+            Instruction::EOR_imm {
+                params: Reg2ImmCarryParams {
+                    rd: Reg::R0,
+                    rn: Reg::R1,
+                    imm32: Imm32Carry::NoCarry { imm32: 2 },
+                    setflags: false,
+                },
+            },
+            InstrOp::Eor,
+        ),
+        (
+            Instruction::BIC_reg {
+                params: Reg3ShiftParams {
+                    rd: Reg::R3,
+                    rn: Reg::R4,
+                    rm: Reg::R5,
+                    shift_t: SRType::LSL,
+                    shift_n: 0,
+                    setflags: SetFlags::False,
+                },
+                thumb32: false,
+            },
+            InstrOp::Bic,
+        ),
+        (
+            Instruction::ORN_imm {
+                params: Reg2ImmCarryParams {
+                    rd: Reg::R1,
+                    rn: Reg::R2,
+                    imm32: Imm32Carry::NoCarry { imm32: 1 },
+                    setflags: false,
+                },
+            },
+            InstrOp::Orn,
+        ),
+        (
+            Instruction::TST_imm {
+                params: RegImmCarryNoSetFlagsParams {
+                    rn: Reg::R0,
+                    imm32: Imm32Carry::NoCarry { imm32: 3 },
+                },
+            },
+            InstrOp::Tst,
+        ),
+        (
+            Instruction::TEQ_reg {
+                params: Reg2ShiftNoSetFlagsParams {
+                    rn: Reg::R1,
+                    rm: Reg::R3,
+                    shift_t: SRType::LSL,
+                    shift_n: 0,
+                },
+            },
+            InstrOp::Teq,
+        ),
+        (
+            Instruction::CMP_imm {
+                params: RegImmParams {
+                    r: Reg::R0,
+                    imm32: 3,
+                },
+                thumb32: false,
+            },
+            InstrOp::Cmp,
+        ),
+        (
+            Instruction::CMN_reg {
+                params: Reg2ShiftNoSetFlagsParams {
+                    rn: Reg::R12,
+                    rm: Reg::R1,
+                    shift_t: SRType::LSL,
+                    shift_n: 1,
+                },
+                thumb32: true,
+            },
+            InstrOp::Cmn,
+        ),
+        (
+            Instruction::LSR_imm {
+                params: Reg2ShiftNParams {
+                    rd: Reg::R0,
+                    rm: Reg::R4,
+                    shift_n: 1,
+                    setflags: SetFlags::NotInITBlock,
+                },
+                thumb32: false,
+            },
+            InstrOp::Shift,
+        ),
+        (
+            Instruction::ROR_reg {
+                params: Reg3Params {
+                    rd: Reg::R1,
+                    rn: Reg::R2,
+                    rm: Reg::R3,
+                    setflags: SetFlags::False,
+                },
+                thumb32: true,
+            },
+            InstrOp::Shift,
+        ),
+        (
+            Instruction::MOVT {
+                params: MovtParams {
+                    rd: Reg::R1,
+                    imm16: 1234,
+                },
+            },
+            InstrOp::Movt,
+        ),
+        (Instruction::NOP { thumb32: false }, InstrOp::Nop),
+        (
+            Instruction::B_t24 {
+                imm32: -4,
+                thumb32: false,
+            },
+            InstrOp::Branch,
+        ),
+        (
+            Instruction::B_t13 {
+                params: CondBranchParams {
+                    cond: zmu_cortex_m::core::condition::Condition::EQ,
+                    imm32: 0,
+                },
+                thumb32: false,
+            },
+            InstrOp::BranchCond,
+        ),
+        (Instruction::BL { imm32: 8 }, InstrOp::BranchLink),
+        (Instruction::BX { rm: Reg::LR }, InstrOp::BranchExchange),
+        (
+            Instruction::BLX { rm: Reg::R0 },
+            InstrOp::BranchLinkRegister,
+        ),
+        (
+            Instruction::CBZ {
+                params: ParamsRegImm32 {
+                    rn: Reg::R0,
+                    imm32: 0,
+                },
+            },
+            InstrOp::CompareZero,
+        ),
+        (
+            Instruction::CBNZ {
+                params: ParamsRegImm32 {
+                    rn: Reg::R0,
+                    imm32: 4,
+                },
+            },
+            InstrOp::CompareNonZero,
+        ),
+    ];
+    for (index, (instruction, want)) in cases.into_iter().enumerate() {
+        let shape = shape_of(instruction);
+        assert_eq!(
+            shape.op, want,
+            "case {index} ({instruction}) must read as {want:?}, got {:?}",
+            shape.op
+        );
+    }
+}
+
+#[test]
+fn the_shape_reports_naming_operands_of_data_forms_and_branch_targets() {
+    use zmu_cortex_m::core::instruction::*;
+    // Mov naming SP as a source, and as a destination.
+    let mov_rm_sp = Instruction::MOV_reg {
+        params: Reg2Params {
+            rd: Reg::R0,
+            rm: Reg::SP,
+            setflags: SetFlags::False,
+        },
+        thumb32: false,
+    };
+    assert!(shape_of(mov_rm_sp).names_sp_or_pc, "mov r0, sp names SP");
+    let mov_rd_sp = Instruction::MOV_imm {
+        params: RegImmCarryParams {
+            rd: Reg::SP,
+            imm32: Imm32Carry::NoCarry { imm32: 0 },
+            setflags: SetFlags::False,
+        },
+        thumb32: false,
+    };
+    assert!(shape_of(mov_rd_sp).names_sp_or_pc, "mov imm to SP names SP");
+    // A compare whose shifted second operand is PC.
+    let cmp_rm_pc = Instruction::CMP_reg {
+        params: Reg2ShiftNoSetFlagsParams {
+            rn: Reg::R11,
+            rm: Reg::PC,
+            shift_t: SRType::LSL,
+            shift_n: 0,
+        },
+        thumb32: false,
+    };
+    assert!(shape_of(cmp_rm_pc).names_sp_or_pc, "cmp r11, pc names PC");
+    // The plain forms say no.
+    let plain = Instruction::ADD_reg {
+        params: Reg3ShiftParams {
+            rd: Reg::R1,
+            rn: Reg::R2,
+            rm: Reg::R3,
+            shift_t: SRType::LSL,
+            shift_n: 0,
+            setflags: SetFlags::False,
+        },
+        thumb32: false,
+    };
+    assert!(!shape_of(plain).names_sp_or_pc, "r1-r3 name neither");
+    // The SP-named add form (`add rd, SP, rm`) names SP by construction, whatever its
+    // rd and rm are.
+    let add_sp_form = Instruction::ADD_sp_reg {
+        params: Reg2ShiftParams {
+            rd: Reg::R8,
+            rm: Reg::R1,
+            shift_t: SRType::LSL,
+            shift_n: 0,
+            setflags: SetFlags::NotInITBlock,
+        },
+        thumb32: false,
+    };
+    assert!(
+        shape_of(add_sp_form).names_sp_or_pc,
+        "add rd, SP, rm names SP by construction"
+    );
+    // MOVT writing SP names SP: section 5 keeps every form writing SP out.
+    let movt_sp = Instruction::MOVT {
+        params: MovtParams {
+            rd: Reg::SP,
+            imm16: 0,
+        },
+    };
+    assert!(shape_of(movt_sp).names_sp_or_pc, "movt to SP names SP");
+    // BX and BLX report the register they branch to: the fact is the same operand fact,
+    // and the builder — not the shape — decides what a naming branch means (refused, for
+    // the PC-read and context reasons recorded on the builder's branch arm). A plain
+    // target register says no; NOP names no register.
+    assert!(
+        shape_of(Instruction::BX { rm: Reg::SP }).names_sp_or_pc,
+        "bx sp names SP as its target register"
+    );
+    assert!(
+        shape_of(Instruction::BX { rm: Reg::PC }).names_sp_or_pc,
+        "bx pc names PC as its target register"
+    );
+    assert!(
+        shape_of(Instruction::BLX { rm: Reg::SP }).names_sp_or_pc,
+        "blx sp names SP as its target register"
+    );
+    assert!(
+        !shape_of(Instruction::BX { rm: Reg::LR }).names_sp_or_pc,
+        "bx lr names neither"
+    );
+    assert!(
+        !shape_of(Instruction::NOP { thumb32: false }).names_sp_or_pc,
+        "NOP names no register"
+    );
+}
+
+#[test]
+fn operations_outside_the_vocabulary_read_as_other() {
+    use zmu_cortex_m::core::instruction::*;
+    let cases: [Instruction; 8] = [
+        Instruction::LDR_lit {
+            params: RegImm32AddParams {
+                rt: Reg::R0,
+                imm32: 4,
+                add: true,
+            },
+            thumb32: false,
+        },
+        Instruction::PUSH {
+            registers: Default::default(),
+            thumb32: false,
+        },
+        Instruction::MUL {
+            params: Reg3Params {
+                rd: Reg::R1,
+                rn: Reg::R2,
+                rm: Reg::R3,
+                setflags: SetFlags::False,
+            },
+            thumb32: true,
+        },
+        Instruction::RRX {
+            params: Reg2Params {
+                rd: Reg::R1,
+                rm: Reg::R2,
+                setflags: SetFlags::False,
+            },
+        },
+        Instruction::ADR {
+            params: RegImmParams {
+                r: Reg::R0,
+                imm32: 4,
+            },
+            thumb32: false,
+        },
+        Instruction::SVC { imm32: 0 },
+        Instruction::CPS {
+            im: false,
+            affect_pri: true,
+            affect_fault: false,
+        },
+        Instruction::UDF {
+            imm32: 0,
+            opcode: zmu_cortex_m::core::thumb::ThumbCode::Thumb16 { opcode: 0xde00 },
+            thumb32: false,
+        },
+    ];
+    for (index, instruction) in cases.into_iter().enumerate() {
+        assert_eq!(
+            shape_of(instruction).op,
+            InstrOp::Other,
+            "case {index} ({instruction}) must read as Other"
+        );
+    }
+}

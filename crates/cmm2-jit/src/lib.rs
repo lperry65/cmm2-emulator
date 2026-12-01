@@ -40,6 +40,11 @@ mod host;
 // build still sees the full dead-code lint over the writer.
 #[cfg_attr(not(test), allow(dead_code))]
 mod writer;
+// The block builder's first user is slice D's emitter and slice E's strategy, neither of
+// which has landed; unit-tested here, unused in the production build by design. As for
+// `writer`, the exemption is `not(test)`, so test builds keep the full dead-code lint.
+#[cfg_attr(not(test), allow(dead_code))]
+mod block;
 
 #[cfg(test)]
 mod tests {

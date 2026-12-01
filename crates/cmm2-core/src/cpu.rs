@@ -220,6 +220,169 @@ impl fmt::Display for GuestInstr {
     }
 }
 
+/// What kind of operation a decoded instruction is, in the core's own words, as far as the
+/// block builder's vocabulary reaches. This names operations, not coverage: the covered
+/// list (plan section 5), the cycle table (section 6) and the block rules (section 4)
+/// live in the builder, and the core
+/// decides nothing about what may be translated. `Other` is every operation the vocabulary
+/// does not name — loads and stores, the multiplies and divides, PUSH/POP, MSR/MRS/CPS, IT,
+/// the hints other than NOP, the FP and DSP families, UDF, and anything a future decoder
+/// addition produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstrOp {
+    /// MOV, in any decoded form (T3 MOVW decodes to the immediate form).
+    Mov,
+    /// MVN. The T16 NOT/MVNS encoding decodes here too (measured: 0x43C0 → MVN_reg).
+    Mvn,
+    /// ADD, including the SP-named form.
+    Add,
+    /// SUB, in any decoded form, including the SP-immediate form (`sub SP, #imm`).
+    Sub,
+    /// RSB, which is also how NEG decodes.
+    Rsb,
+    /// ADC.
+    Adc,
+    /// SBC.
+    Sbc,
+    /// AND.
+    And,
+    /// ORR.
+    Orr,
+    /// EOR.
+    Eor,
+    /// BIC.
+    Bic,
+    /// ORN.
+    Orn,
+    /// TST.
+    Tst,
+    /// TEQ.
+    Teq,
+    /// CMP.
+    Cmp,
+    /// CMN.
+    Cmn,
+    /// A shift or rotate as its own instruction: LSL, LSR, ASR or ROR, register or
+    /// immediate form. RRX is not in this vocabulary and reads as `Other`.
+    Shift,
+    /// MOVT.
+    Movt,
+    /// NOP.
+    Nop,
+    /// An unconditional branch: B (T16) or B.W.
+    Branch,
+    /// A conditional branch: B<cond> (T16) or its B.W form.
+    BranchCond,
+    /// BL. This fork has no pattern for the BLX-immediate encoding: measured,
+    /// `decode_32(0xF000_E802)` yields `UDF`, so that encoding reaches [`InstrOp::Other`].
+    BranchLink,
+    /// BX.
+    BranchExchange,
+    /// BLX register.
+    BranchLinkRegister,
+    /// CBZ.
+    CompareZero,
+    /// CBNZ.
+    CompareNonZero,
+    /// Everything the vocabulary does not name.
+    Other,
+}
+
+/// The block builder's view of one decoded instruction: the operation it is, and whether
+/// any register operand names SP or PC. The SP/PC fact is an operand fact, not a coverage
+/// decision: section 5 of the M1 plan uses it to keep every SP- and PC-naming
+/// data-processing form off the covered list, and the builder uses it to refuse the
+/// `bx`/`blx` forms whose target register is SP or PC (reasons on the builder's branch
+/// arm). `B`, `B<cond>` and `BL` target an immediate and bind no register; `CBZ` and
+/// `CBNZ` name their Rn through a 3-bit field (R0-R7 only, cbz.rs:8), so no form of
+/// theirs can name SP or PC; NOP names none. A wider compare-and-branch form reaching
+/// `GuestInstr::shape` would have to add its `rn` to this fact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstrShape {
+    /// Which operation this is.
+    pub op: InstrOp,
+    /// Whether an operand register — a data-form operand, or the target register a `bx`
+    /// or `blx` branches to — is SP or PC.
+    pub names_sp_or_pc: bool,
+}
+
+/// Whether any of these operand registers is SP or PC.
+fn names_sp_or_pc(regs: &[Reg]) -> bool {
+    regs.iter().any(|r| matches!(r, Reg::SP | Reg::PC))
+}
+
+impl GuestInstr {
+    /// The operation and SP/PC operand fact of this instruction.
+    pub fn shape(&self) -> InstrShape {
+        use Instruction::*;
+        // The data forms bind the operand registers the SP/PC fact reads; `ADD_sp_reg`
+        // names SP by construction ("add rd, SP, rm"), so its list carries SP whatever
+        // rd and rm hold. BX and BLX bind the register they branch to: the fact is the
+        // same operand fact, and the builder decides what a naming branch means. `B`,
+        // `B<cond>` and `BL` target an immediate and bind no register. `CBZ`/`CBNZ` bind
+        // nothing here because their T1 form names Rn through a 3-bit field (R0-R7 only,
+        // cbz.rs:8), so it can never be SP or PC; a wider compare-and-branch form would
+        // have to bind its `rn`. NOP names no register.
+        let (op, regs): (InstrOp, &[Reg]) = match &self.0 {
+            MOV_reg { params, .. } => (InstrOp::Mov, &[params.rd, params.rm]),
+            MOV_imm { params, .. } => (InstrOp::Mov, &[params.rd]),
+            MVN_reg { params, .. } => (InstrOp::Mvn, &[params.rd, params.rm]),
+            MVN_imm { params, .. } => (InstrOp::Mvn, &[params.rd]),
+            ADD_reg { params, .. } => (InstrOp::Add, &[params.rd, params.rn, params.rm]),
+            ADD_imm { params, .. } => (InstrOp::Add, &[params.rd, params.rn]),
+            ADD_sp_reg { .. } => (InstrOp::Add, &[Reg::SP]),
+            SUB_reg { params, .. } => (InstrOp::Sub, &[params.rd, params.rn, params.rm]),
+            SUB_imm { params, .. } => (InstrOp::Sub, &[params.rd, params.rn]),
+            RSB_reg { params, .. } => (InstrOp::Rsb, &[params.rd, params.rn, params.rm]),
+            RSB_imm { params, .. } => (InstrOp::Rsb, &[params.rd, params.rn]),
+            ADC_reg { params, .. } => (InstrOp::Adc, &[params.rd, params.rn, params.rm]),
+            ADC_imm { params, .. } => (InstrOp::Adc, &[params.rd, params.rn]),
+            SBC_reg { params, .. } => (InstrOp::Sbc, &[params.rd, params.rn, params.rm]),
+            SBC_imm { params, .. } => (InstrOp::Sbc, &[params.rd, params.rn]),
+            AND_reg { params, .. } => (InstrOp::And, &[params.rd, params.rn, params.rm]),
+            AND_imm { params, .. } => (InstrOp::And, &[params.rd, params.rn]),
+            ORR_reg { params, .. } => (InstrOp::Orr, &[params.rd, params.rn, params.rm]),
+            ORR_imm { params, .. } => (InstrOp::Orr, &[params.rd, params.rn]),
+            EOR_reg { params, .. } => (InstrOp::Eor, &[params.rd, params.rn, params.rm]),
+            EOR_imm { params, .. } => (InstrOp::Eor, &[params.rd, params.rn]),
+            BIC_reg { params, .. } => (InstrOp::Bic, &[params.rd, params.rn, params.rm]),
+            BIC_imm { params, .. } => (InstrOp::Bic, &[params.rd, params.rn]),
+            ORN_reg { params, .. } => (InstrOp::Orn, &[params.rd, params.rn, params.rm]),
+            ORN_imm { params, .. } => (InstrOp::Orn, &[params.rd, params.rn]),
+            TST_reg { params, .. } => (InstrOp::Tst, &[params.rn, params.rm]),
+            TST_imm { params, .. } => (InstrOp::Tst, &[params.rn]),
+            TEQ_reg { params, .. } => (InstrOp::Teq, &[params.rn, params.rm]),
+            TEQ_imm { params, .. } => (InstrOp::Teq, &[params.rn]),
+            CMP_reg { params, .. } => (InstrOp::Cmp, &[params.rn, params.rm]),
+            CMP_imm { params, .. } => (InstrOp::Cmp, &[params.r]),
+            CMN_reg { params, .. } => (InstrOp::Cmn, &[params.rn, params.rm]),
+            CMN_imm { params, .. } => (InstrOp::Cmn, &[params.r]),
+            LSL_imm { params, .. } => (InstrOp::Shift, &[params.rd, params.rm]),
+            LSR_imm { params, .. } => (InstrOp::Shift, &[params.rd, params.rm]),
+            ASR_imm { params, .. } => (InstrOp::Shift, &[params.rd, params.rm]),
+            ROR_imm { params, .. } => (InstrOp::Shift, &[params.rd, params.rm]),
+            LSL_reg { params, .. } => (InstrOp::Shift, &[params.rd, params.rn, params.rm]),
+            LSR_reg { params, .. } => (InstrOp::Shift, &[params.rd, params.rn, params.rm]),
+            ASR_reg { params, .. } => (InstrOp::Shift, &[params.rd, params.rn, params.rm]),
+            ROR_reg { params, .. } => (InstrOp::Shift, &[params.rd, params.rn, params.rm]),
+            MOVT { params, .. } => (InstrOp::Movt, &[params.rd]),
+            NOP { .. } => (InstrOp::Nop, &[]),
+            B_t24 { .. } => (InstrOp::Branch, &[]),
+            B_t13 { .. } => (InstrOp::BranchCond, &[]),
+            BL { .. } => (InstrOp::BranchLink, &[]),
+            BX { rm } => (InstrOp::BranchExchange, &[*rm]),
+            BLX { rm } => (InstrOp::BranchLinkRegister, &[*rm]),
+            CBZ { .. } => (InstrOp::CompareZero, &[]),
+            CBNZ { .. } => (InstrOp::CompareNonZero, &[]),
+            _ => (InstrOp::Other, &[]),
+        };
+        InstrShape {
+            op,
+            names_sp_or_pc: names_sp_or_pc(regs),
+        }
+    }
+}
+
 /// What a `Cpu::plan_block` walk came to: the instructions it fetched and decoded, in order,
 /// and why it stopped.
 #[derive(Debug, PartialEq)]
