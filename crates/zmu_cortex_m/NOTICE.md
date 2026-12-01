@@ -832,9 +832,87 @@ also on, `build.rs` stops.
    guard so it was replaced by the equivalent decoder-wrapper mutation, which was caught. The
    firmware tests print the same 33 instruction-count lines as before batch 5.
 
-`cargo clippy -p zmu_cortex_m --all-targets -- -D warnings` is clean (the crate denies
-`clippy::pedantic`; the test code had unseparated long literals, `assert!` with `==`, and a few
-casts).
+- The first three exports written for the JIT (issue 74, M0): `Processor::set_itstate` sets the IT
+  state, and the executor sets it through the same method now (the private trait method is gone);
+  `Processor::account_cycles` is public, so a JIT can charge a block's cycles in one call; and
+  `Processor::catch_up_counters` charges cycles, advances the DWT counter when it is enabled and
+  moves SysTick on in one step instead of the per-cycle loop in `syst_step`. The closed form
+  leaves the same cycle count, DWT counter, current value, control register and pending SysTick as
+  the loop, checked over 1,584 combinations of reload value, current value, control register and
+  cycle count and over four runs of one to two million cycles, in
+  `crates/zmu_cortex_m/tests/exports.rs`; that file also pins that an instruction takes the
+  condition of the IT state the setter writes. The loop stays for the interpreter.
+- The fourth export, added for the harness (issue 74, M0, 2026-11-26): `Processor::mask_state`
+  returns PRIMASK, FAULTMASK, BASEPRI, the CONTROL bits and the mode in one read-only value,
+  because the lockstep harness has to compare them and they were private. It writes nothing, and
+  `Control` is `Copy` now, so the CONTROL byte is the packing the `From<Control> for u8` already
+  did, bit 2 (FPCA) included. The armv6m build, which has no FAULTMASK or BASEPRI, reads them as
+  false and 0. The unit test `test_mask_state_reports_each_field_on_its_own` stages FAULTMASK,
+  BASEPRI, CONTROL and the mode differently from each other and from the reset state, and
+  PRIMASK stays at its reset value on the armv7-m build, where `tests/exports.rs` pins it with
+  the instructions that move it; each field is asserted on its own, so a frozen or a swapped
+  getter fails it. `the_mask_state_reports_what_real_instructions_set` in `tests/exports.rs`
+  drives MSR, CPSID and an SVC and reads the results back, `the_mask_state_reads_the_defaults`
+  there checks the reset state, and both call the export from outside the crate.
+- The CONTROL byte is pinned against a second route to the same state (issue 74, M0,
+  2026-11-26). Comparing the getter with itself cannot see a fault in the getter, and a getter
+  packed as `u8::from(self.control) & 0b11` kept the whole suite green before this: the harness
+  reads both machines through the same byte, so a dropped FPCA bit made a real divergence read
+  as equal. `the_getter_agrees_with_control_read_by_a_real_mrs` in `tests/exports.rs` now writes
+  CONTROL with `msr` for all eight values and reads it back with `mrs r0, control`, which the
+  executor answers field by field and shares no code with the packing, and compares the two. It
+  also drives the state the real firmware reaches: an FP load with lazy stacking active starts
+  the FP context and sets bit 2. The 50-million-instruction firmware test shows the bit set by
+  executed code, so the byte is not a constant: it is first read set after 227,000 instructions
+  and is set at the end of 49,691 of the 50,000 steps of a thousand instructions, counted on a
+  second machine built the same way, not in the lockstep run (`crates/cmm2-jit/tests/firmware.rs`).
+  The four getter faults planted for this (frozen, PRIMASK and FAULTMASK
+  swapped, CONTROL taken from the mode, CONTROL packed as `& 0b11`) each leave the core and the
+  lockstep tests green and each turns `tests/exports.rs` and the unit test red; the lockstep
+  plants cannot see this class, because a plant writes the value the comparison reads for one
+  machine, so it is visible whatever the getter does.
+- The mask-set axis, added after the re-review found a getter that survives every other read
+  (2026-11-26). A getter that dropped bit 2 only while PRIMASK was set passed the whole suite and
+  the 50-million firmware test, because no test read CONTROL with a mask set. That test now also
+  reads CONTROL with PRIMASK set, with FAULTMASK set, in handler mode, and with PRIMASK set in a
+  handler, each reached with a real instruction (`cpsid i`, `msr faultmask`, `svc`) and each
+  compared with `mrs` as well as asserted at its written value where the build has the FPCA bit;
+  nothing in the file stages a mask or a CONTROL field directly.
+  Thirteen getter faults have been planted against these tests, each turning at least one of them
+  red: the eight of the getter re-review, plus five found since — a getter of
+  `self.basepri & 0x7f`, FPCA dropped only with PRIMASK set in handler mode, BASEPRI bit 7 dropped
+  only while PRIMASK is set, and BASEPRI bit 7 dropped only at the pinned values `0xff` and `0x81`.
+  The first is red
+  in `the_basepri_getter_agrees_with_a_real_mrs_at_every_bit` and the second in
+  `the_getter_agrees_with_a_real_mrs_with_primask_set_in_handler_mode`; a fault conditioned on
+  FAULTMASK or on the mode alone is red in the leg that covers that field, so each leg can fail.
+  BASEPRI is pinned bit by bit for that first fault: `0x5a` and `0` were the only values the
+  getter was asserted against before, and `0x5a` leaves bit 7 out. This core keeps all eight bits
+  of BASEPRI and compares the whole byte, so all eight are asserted, even though the part's SVD
+  reports four implemented priority bits (`nvicPrioBits` = 4 in
+  `crates/cmm2-core/data/STM32H743.svd`) — the top four of an eight-bit priority field on that
+  part, which this core does not truncate to.
+  Combinations not asserted by any test here: FAULTMASK set and then cleared. `msr` refuses to
+  clear it while the execution priority is -1, which
+  `the_mask_state_reports_what_real_instructions_set` asserts, and `cpsie f` decodes as undefined
+  in this core; an exception return does clear it, and whether that return lands in a HardFault is
+  untested. PRIMASK set with handler mode was recorded here as unreachable
+  because `svc` with PRIMASK set does not preempt in this core. That was asserted and it is
+  wrong: the SVC is escalated to a forced HardFault and the handler runs with PRIMASK still set,
+  which `the_getter_agrees_with_a_real_mrs_with_primask_set_in_handler_mode` now drives and
+  compares on both routes. The `mrs` comparison pins that the getter agrees with the executor's
+  route; the written-value assertions in the same file are what pin that CONTROL holds the values
+  they name.
+
+`cargo clippy -p zmu_cortex_m --all-targets -- -D warnings` is clean under the default features,
+under `--no-default-features --features armv7m`, under `--no-default-features --features armv6m`
+and under `--no-default-features --features armv7em` (the crate denies `clippy::pedantic`; the
+test code had unseparated long literals,
+`assert!` with `==`, and a few casts). Three lines M0 added in `systick.rs` were not clean — two
+`doc_markdown` and one `manual_is_multiple_of` — and the gate could not see them because it ran
+with `--exclude zmu_cortex_m`. They are fixed; with them put back the command exits 101 with
+exactly those three errors and at those lines, so the green run is a live check. This crate's own
+lint command is part of a gate from now on, once per feature set.
 
 I also added tests for these changes and updated the one upstream test that expected a fault on a
 store to flash.

@@ -5,7 +5,6 @@
 //! the binary16 values worked out by hand from A2.5 (`FPHalfToSingle`, `FPSingleToHalf`, ...).
 
 use super::Executor;
-use super::ExecutorHelper;
 use super::fp_data_processing::IsaFloatingPointDataProcessing;
 use super::fp_load_and_store::IsaFloatingPointLoadAndStore;
 use super::fp_test_support::*;

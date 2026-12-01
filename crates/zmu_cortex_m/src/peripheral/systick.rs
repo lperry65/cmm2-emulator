@@ -113,6 +113,63 @@ impl SysTick for Processor {
     }
 }
 
+impl Processor {
+    /// Moves `SysTick` on by `cycles` clock cycles in one step, and leaves the state the loop in
+    /// `syst_step` leaves: the current value, the count flag and whether `SysTick` is pending.
+    ///
+    /// A counter that is running counts down to zero and then holds zero for one cycle before
+    /// it reloads, so the first zero is `cvr` cycles away for a running counter and `reload + 1`
+    /// away for one already at zero, and the zeros repeat every `reload + 1` cycles. A reload
+    /// of zero counts down to zero once and stays there.
+    pub(crate) fn syst_step_closed_form(&mut self, cycles: u32) {
+        if (self.syst_csr & SYST_CSR_ENABLE) == 0 || cycles == 0 {
+            return;
+        }
+        let reload = u64::from(self.syst_rvr & 0x00ff_ffff);
+        let n = u64::from(cycles);
+        let start = u64::from(self.syst_cvr);
+        let (zeros, left) = if reload == 0 {
+            if n < start {
+                (0, start - n)
+            } else if start == 0 {
+                (0, 0)
+            } else {
+                (1, 0)
+            }
+        } else {
+            let period = reload + 1;
+            if start == 0 {
+                if n < period {
+                    (0, period - n)
+                } else {
+                    (1 + (n - period) / period, left_after_zero(n, period))
+                }
+            } else if n < start {
+                (0, start - n)
+            } else {
+                (1 + (n - start) / period, left_after_zero(n - start, period))
+            }
+        };
+        self.syst_cvr = left as u32;
+        if zeros > 0 {
+            self.syst_csr |= SYST_CSR_COUNTFLAG;
+            if (self.syst_csr & SYST_CSR_TICKINT) == SYST_CSR_TICKINT {
+                self.set_exception_pending(Exception::SysTick);
+            }
+        }
+    }
+}
+
+/// Where the counter stands `steps` cycles after it reached zero: zero on the cycle it reached
+/// zero, then the reload value on the next, then one less each cycle.
+fn left_after_zero(steps: u64, period: u64) -> u64 {
+    if steps.is_multiple_of(period) {
+        0
+    } else {
+        period - steps % period
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

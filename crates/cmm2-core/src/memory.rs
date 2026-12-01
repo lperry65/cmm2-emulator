@@ -235,6 +235,13 @@ impl MemoryMap {
         self.regions[region].data.get(offset..offset + len)
     }
 
+    /// The RAM regions and their bytes, in the order of `REGIONS`, for the lockstep harness.
+    pub(crate) fn ram_regions(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.regions
+            .iter()
+            .map(|region| (region.base, &region.data[..]))
+    }
+
     pub fn read8(&mut self, addr: u32) -> u8 {
         self.read_bytes::<1>(addr)[0]
     }

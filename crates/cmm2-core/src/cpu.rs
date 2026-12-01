@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::fmt;
 use std::rc::Rc;
 
+use zmu_cortex_m::MaskState;
 use zmu_cortex_m::Processor;
 use zmu_cortex_m::bus::Bus;
 use zmu_cortex_m::core::fault;
@@ -149,6 +150,33 @@ pub enum Stop {
     /// The next instruction is at this address and has not run.
     Address(u32),
     Fault(Fault),
+}
+
+/// What runs the guest's instructions inside a run.
+///
+/// `Cpu::run_until` uses the interpreter, one instruction at a time, and that is the oracle the
+/// rest of the emulator is checked against. A JIT implements this trait over the public `Cpu`
+/// API: `run_block` translates and runs a block, and hands each instruction it has no
+/// translation for back to `Cpu::step`. The M0 stub in `cmm2-jit` hands every instruction back.
+pub trait ExecutionStrategy {
+    /// Runs one block of the guest's code from the CPU's current state. Returns the fault that
+    /// stopped it, if any, in the form `Cpu::step` returns it.
+    ///
+    /// A block runs at least one instruction, and must not run past `stop_at` or the run's
+    /// remaining instruction count: the run loop checks both only between blocks, so a block that
+    /// spanned one would stop the run late. The loop does not pass either value in, so only
+    /// `Interpreter`, whose blocks are one instruction, keeps to this today; a strategy with
+    /// longer blocks will need them passed in.
+    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault>;
+}
+
+/// The interpreter as a strategy: one instruction per block.
+pub struct Interpreter;
+
+impl ExecutionStrategy for Interpreter {
+    fn run_block(&mut self, cpu: &mut Cpu) -> Option<Fault> {
+        cpu.step()
+    }
 }
 
 /// The core registers in the private peripheral bus (0xE000_0000 up to 0xE010_0000) that zmu
@@ -324,9 +352,23 @@ impl Cpu {
     }
 
     /// Steps until `max_instructions` more have run, the next instruction is at `stop_at` (the
-    /// Thumb bit is ignored) or a fault stops it.
+    /// Thumb bit is ignored) or a fault stops it. The interpreter runs every instruction.
     pub fn run_until(&mut self, max_instructions: u64, stop_at: Option<u32>) -> Stop {
-        self.run_loop(max_instructions, stop_at, |_, _| {})
+        self.run_until_with(max_instructions, stop_at, &mut Interpreter)
+    }
+
+    /// The same, with the guest's code run by `strategy`. The run loop's own work does not
+    /// change: its limit, `stop_at`, the lockup check and the trace are all still its, and every
+    /// pass of the loop is one block of the strategy. The limit, `stop_at` and the lockup are
+    /// checked between blocks, so a block must not pass `stop_at` or the remaining instruction
+    /// count (see `ExecutionStrategy::run_block`).
+    pub fn run_until_with(
+        &mut self,
+        max_instructions: u64,
+        stop_at: Option<u32>,
+        strategy: &mut dyn ExecutionStrategy,
+    ) -> Stop {
+        self.run_loop(max_instructions, stop_at, |_, _| {}, strategy)
     }
 
     pub fn run(&mut self, max_instructions: u64) -> Stop {
@@ -334,16 +376,22 @@ impl Cpu {
     }
 
     /// Like `run_until`, and calls `trace` with the address and disassembly of each instruction
-    /// just before it runs. Only this method pays for the disassembly.
+    /// just before it runs. Only this method pays for the disassembly, and it runs on the
+    /// interpreter.
     pub fn run_traced(
         &mut self,
         max_instructions: u64,
         stop_at: Option<u32>,
         mut trace: impl FnMut(u32, &str),
     ) -> Stop {
-        self.run_loop(max_instructions, stop_at, |cpu, pc| {
-            trace(pc, &cpu.describe_next());
-        })
+        self.run_loop(
+            max_instructions,
+            stop_at,
+            |cpu, pc| {
+                trace(pc, &cpu.describe_next());
+            },
+            &mut Interpreter,
+        )
     }
 
     fn run_loop(
@@ -351,6 +399,7 @@ impl Cpu {
         max_instructions: u64,
         stop_at: Option<u32>,
         mut before: impl FnMut(&mut Cpu, u32),
+        strategy: &mut dyn ExecutionStrategy,
     ) -> Stop {
         let limit = self.instruction_count().saturating_add(max_instructions);
         while self.instruction_count() < limit {
@@ -368,7 +417,7 @@ impl Cpu {
                 return Stop::Address(pc);
             }
             before(self, pc);
-            if let Some(fault) = self.step() {
+            if let Some(fault) = strategy.run_block(self) {
                 return Stop::Fault(fault);
             }
         }
@@ -418,6 +467,13 @@ impl Cpu {
     /// An estimate of the core's clock cycles.
     pub fn cycle_count(&self) -> u64 {
         self.processor.cycle_count
+    }
+
+    /// The interrupt masks, the CONTROL bits and the execution mode, as `Processor::mask_state`
+    /// reports them. This is the view the lockstep harness compares, and a test that reads it
+    /// after a run is reading the same byte.
+    pub fn mask_state(&self) -> MaskState {
+        self.processor.mask_state()
     }
 
     /// Reads a word as the core would: flash and DTCM are the core's own, the rest comes from
@@ -643,6 +699,16 @@ impl Cpu {
 
     pub fn memory(&self) -> RefMut<'_, MemoryMap> {
         self.memory.borrow_mut()
+    }
+
+    /// The core itself, for the lockstep harness, which compares its state and, in its tests,
+    /// perturbs it.
+    pub(crate) fn processor(&self) -> &Processor {
+        &self.processor
+    }
+
+    pub(crate) fn processor_mut(&mut self) -> &mut Processor {
+        &mut self.processor
     }
 
     pub fn irqs(&self) -> Irqs {

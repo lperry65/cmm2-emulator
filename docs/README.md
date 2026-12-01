@@ -9,6 +9,8 @@ Project documentation lives here as markdown.
 - [speed.md](speed.md): how fast the interpreter runs today, where the host time goes, the ten
   things I looked at and what each was worth, which figures I measured and which I estimated, and
   what real speed needs (issues 15, 16 and 74).
+- [jit.md](jit.md): the JIT (issue 74): the seam in the CPU, the `cmm2-jit` crate, the lockstep
+  harness and how to run it, and what comes next.
 - [goals.md](goals.md): what the emulator is for and what follows from that.
 - [hardware-map.md](hardware-map.md): the CMM2 Gen 2 hardware as measured and documented.
 - [background.md](background.md): what existed before, the three levels of emulator, and the
@@ -36,11 +38,13 @@ Local copies of manuals, schematics and firmware are kept in `reference/`, which
 
 ## Code layout
 
-The repository is a Cargo workspace with three members, two of them mine:
+The repository is a Cargo workspace with four members, three of them mine:
 
 - `cmm2-core`: the emulation (CPU, memory, peripherals). It has no SDL or UI dependency, so it
   can be tested on its own and reused.
 - `cmm2-emulator`: the front end binary. It owns the window and input and drives `cmm2-core`.
+- `cmm2-jit`: the x86-64 JIT (issue 74). M0 is the seam in `cmm2-core` and the lockstep harness;
+  the crate holds the stub strategy and the tests, and no translated code yet.
 - `zmu_cortex_m`: the Cortex-M core, a vendored copy of the one in
   [zmu](https://github.com/jjkt/zmu) with my changes to it (listed in
   `crates/zmu_cortex_m/NOTICE.md`). It is Apache-2.0, as upstream; `cmm2-core` depends on it.

@@ -5,7 +5,7 @@
 //! Every test takes an SVC from Thread mode inside `itt eq` (so the frame holds an ITSTATE that is
 //! not zero), then runs the returning instruction in Handler mode.
 
-use super::{Executor, ExecutorHelper};
+use super::Executor;
 use crate::Processor;
 use crate::ProcessorMode;
 use crate::bus::Bus;

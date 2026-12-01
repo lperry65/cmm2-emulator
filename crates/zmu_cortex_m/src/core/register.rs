@@ -1266,7 +1266,7 @@ impl fmt::Display for SpecialReg {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 /// CONTROL register parts
 pub struct Control {
     /// Thread mode priviledge level
