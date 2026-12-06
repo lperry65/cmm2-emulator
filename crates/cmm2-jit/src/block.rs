@@ -297,9 +297,9 @@ mod tests {
     #[test]
     fn the_arithmetic_and_logic_forms_of_plan_five_are_covered() {
         // One case per family of the plan's data-processing list, plus one row per
-        // decoder arm the gate sweep found unrowed (the seven after `nop`); every row
-        // asserts its own operation, so a family mapped to the wrong op fails by name,
-        // not by count.
+        // decoder arm a prior review round found unrowed (the seven after `nop`); every
+        // row asserts its own operation, so a family mapped to the wrong op fails by
+        // name, not by count.
         let cases: [(u32, InstrOp); 34] = [
             (0x2001, InstrOp::Mov),        // movs r0, #1
             (0x4608, InstrOp::Mov),        // mov r0, r1
@@ -328,10 +328,10 @@ mod tests {
             (0xFA02_F103, InstrOp::Shift), // lsl.w r1, r2, r3
             (0xF2C0_41D2, InstrOp::Movt),  // movt r1, #1234
             (0xBF00, InstrOp::Nop),        // nop
-            // The seven zmu decode arms the gate sweep found with no row, one row each,
-            // labelled from arm-linux-gnueabihf-as + objdump receipts (2026-12-01). Each
-            // row's registers differ so a params list bound to the wrong field is visible
-            // in the decode probe (fix5-fork-decodes.txt at run time), never all-r0.
+            // The seven zmu decode arms a prior review round found with no row, one row
+            // each, labelled from arm-linux-gnueabihf-as + objdump receipts (2026-12-01).
+            // Each row's registers differ so a params list bound to the wrong field is
+            // visible in the decode probe, never all-r0.
             (0xF042_0234, InstrOp::Orr),   // orr.w r2, r2, #52
             (0xF023_0312, InstrOp::Bic),   // bic.w r3, r3, #18
             (0xF095_0F7A, InstrOp::Teq),   // teq r5, #122
@@ -507,7 +507,7 @@ mod tests {
         let mut items: Vec<u32> = (0..34)
             .map(|i| if i % 2 == 0 { 0x2001 } else { 0x2102 })
             .collect();
-        items.push(0xD1FE); // bne .-4
+        items.push(0xD1FE); // bne .
         let (_cpu, built) = build_of(&items, 40);
         let block = built.expect("34 movs build");
         assert_eq!(block.instructions.len(), BLOCK_CAP);
