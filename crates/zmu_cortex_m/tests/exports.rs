@@ -269,10 +269,10 @@ fn the_getter_agrees_with_control_read_by_a_real_mrs() {
     );
 }
 
-// BASEPRI through both routes, bit by bit. Before the gate round of 2026-11-26 the getter was
+// BASEPRI through both routes, bit by bit. Before 2026-11-26 the getter was
 // asserted only against `0x5a` and `0`, and `0x5a` is `0b0101_1010`: bit 7 was never set or
-// cleared anywhere, so a getter of `self.basepri & 0x7f` kept the whole suite green (the gate
-// planted it and measured that).
+// cleared anywhere, so a getter of `self.basepri & 0x7f` kept the whole suite green (the mutant
+// getter was planted deliberately and measured).
 // Bit coverage alone was not enough: this test runs with both masks clear, so a getter that
 // dropped a bit only while a mask was set survived it and the whole suite. That mask axis is
 // `the_basepri_getter_agrees_with_a_real_mrs_in_every_mask_state` below, which sweeps the field.
