@@ -871,7 +871,7 @@ also on, `build.rs` stops.
   lockstep tests green and each turns `tests/exports.rs` and the unit test red; the lockstep
   plants cannot see this class, because a plant writes the value the comparison reads for one
   machine, so it is visible whatever the getter does.
-- The mask-set axis, added after the re-review found a getter that survives every other read
+- The mask-set axis, added because a getter can survive every other read
   (2026-11-26). A getter that dropped bit 2 only while PRIMASK was set passed the whole suite and
   the 50-million firmware test, because no test read CONTROL with a mask set. That test now also
   reads CONTROL with PRIMASK set, with FAULTMASK set, in handler mode, and with PRIMASK set in a
@@ -909,10 +909,10 @@ under `--no-default-features --features armv7m`, under `--no-default-features --
 and under `--no-default-features --features armv7em` (the crate denies `clippy::pedantic`; the
 test code had unseparated long literals,
 `assert!` with `==`, and a few casts). Three lines M0 added in `systick.rs` were not clean — two
-`doc_markdown` and one `manual_is_multiple_of` — and the gate could not see them because it ran
+`doc_markdown` and one `manual_is_multiple_of` — and they went unseen because the check ran
 with `--exclude zmu_cortex_m`. They are fixed; with them put back the command exits 101 with
 exactly those three errors and at those lines, so the green run is a live check. This crate's own
-lint command is part of a gate from now on, once per feature set.
+lint command is part of the checks from now on, once per feature set.
 
 I also added tests for these changes and updated the one upstream test that expected a fault on a
 store to flash.

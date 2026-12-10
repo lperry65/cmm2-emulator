@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn the_arithmetic_and_logic_forms_of_plan_five_are_covered() {
         // One case per family of the plan's data-processing list, plus one row per
-        // decoder arm a prior review round found unrowed (the seven after `nop`); every
+        // decoder arm that had no row of its own (the seven after `nop`); every
         // row asserts its own operation, so a family mapped to the wrong op fails by
         // name, not by count.
         let cases: [(u32, InstrOp); 34] = [
@@ -328,7 +328,7 @@ mod tests {
             (0xFA02_F103, InstrOp::Shift), // lsl.w r1, r2, r3
             (0xF2C0_41D2, InstrOp::Movt),  // movt r1, #1234
             (0xBF00, InstrOp::Nop),        // nop
-            // The seven zmu decode arms a prior review round found with no row, one row
+            // The seven zmu decode arms that had no row of their own, one row
             // each, labelled from arm-linux-gnueabihf-as + objdump receipts (2026-12-01).
             // Each row's registers differ so a params list bound to the wrong field is
             // visible in the decode probe, never all-r0.
