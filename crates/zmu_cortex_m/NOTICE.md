@@ -879,7 +879,7 @@ also on, `build.rs` stops.
   compared with `mrs` as well as asserted at its written value where the build has the FPCA bit;
   nothing in the file stages a mask or a CONTROL field directly.
   Thirteen getter faults have been planted against these tests, each turning at least one of them
-  red: the eight of the getter re-review, plus five found since — a getter of
+  red: eight planted first, plus five planted since — a getter of
   `self.basepri & 0x7f`, FPCA dropped only with PRIMASK set in handler mode, BASEPRI bit 7 dropped
   only while PRIMASK is set, and BASEPRI bit 7 dropped only at the pinned values `0xff` and `0x81`.
   The first is red
