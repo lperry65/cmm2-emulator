@@ -156,7 +156,7 @@ fn the_run_loop_hands_each_block_the_stop_address() {
 }
 
 // The default run must keep the interpreter's own figures, not merely agree with another run of
-// the same code: these are the values `run` gave at 62f4c62, before the seam.
+// the same code: these are the values `run` gave at fdfd48f, before the seam.
 #[test]
 fn the_interpreter_strategy_gives_the_same_run_as_the_default() {
     let mut default = cpu(&THREE);
