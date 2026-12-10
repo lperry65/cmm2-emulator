@@ -1,25 +1,26 @@
 //! The x86-64 JIT's home: a crate of its own over the core's public API, with the interpreter
 //! as the fallback on every host.
 //!
-//! M0 built no code generator and mapped no executable memory. This build adds the machinery a
-//! translator emits into: on Linux x86-64, `host` owns one fixed executable-memory pool whose
-//! pages are writable or executable and never both, and `writer` assembles bytes into a buffer
-//! with label references that close to branch displacements. On top of that it emits x86-64 for
-//! the data-processing instructions of the covered list and for the branch that ends a block,
-//! and can run one such block over a machine. No strategy chooses blocks yet, so the library
-//! still translates nothing in a real run: `available()` is false on every host, and `Stub`
-//! still hands every instruction back to the interpreter. The bytes that run are the
-//! emitter's, under its tests and the encoding sweep, and the hand-written snippets of the
-//! self-tests and the pool tests.
+//! On Linux x86-64 the crate translates. `host` owns one executable-memory pool whose pages are
+//! writable or executable and never both, `writer` assembles bytes into a buffer with label
+//! references that close to branch displacements, and `host::emit` writes x86-64 for the
+//! data-processing instructions of the covered list and for the branch that ends a block. [`Jit`]
+//! is the strategy that chooses blocks: it checks at every block entry that nothing timed or
+//! interrupt-driven can fire inside the block, runs the block's generated code over the machine
+//! from a cache of blocks it has built, and hands every other instruction, and every guarded
+//! moment, back to the interpreter one `Cpu::step` at a time. Where the host refuses executable
+//! memory, `Jit` is the interpreter, as [`Stub`] is. On every other host `Jit` and `Stub` are
+//! the same thing, and [`available`] says so.
 //! The exports written for the JIT are `Processor::set_itstate`,
 //! `Processor::account_cycles`, `Processor::catch_up_counters` and the read-only
-//! `Processor::mask_state`, which the harness compares. This build calls none of the first
-//! three: the stub hands every instruction back with `Cpu::step`.
+//! `Processor::mask_state`, which the harness compares. The strategy calls the third, through
+//! the core's block exit, and neither of the first two.
 
 use cmm2_core::{Cpu, ExecutionStrategy, Fault};
 
-/// The JIT's strategy for this build: it translates nothing, and hands every instruction back
-/// to the interpreter with `Cpu::step`.
+/// A strategy that translates nothing and hands every instruction back to the interpreter with
+/// `Cpu::step`. [`Jit`] is the crate's strategy; this one is kept for the older tests and as the
+/// baseline a run is compared against.
 pub struct Stub;
 
 impl ExecutionStrategy for Stub {
@@ -28,30 +29,49 @@ impl ExecutionStrategy for Stub {
     }
 }
 
-/// Whether this build runs translated code. It does not on any host yet: M0 has no code
-/// generator, so the interpreter runs everywhere until the first one lands.
+/// Whether this build runs translated code: on Linux x86-64 it does, and everywhere else the
+/// interpreter runs every instruction.
 pub fn available() -> bool {
     host::TRANSLATES
 }
 
+const _: () = assert!(
+    host::TRANSLATES == cfg!(all(target_os = "linux", target_arch = "x86_64")),
+    "the JIT translates on Linux x86-64 and nowhere else"
+);
+
+mod counters;
 mod host;
-// Outside its own tests the writer is used by the pool and the host self-tests, and the
-// pool's first user outside its own tests is slice D's emitter and its sweep (plan 9.3);
-// the first shipping user is slice E's strategy, which has not landed yet, so the
-// production build carries both unused by design. The exemption is `not(test)`: every test
-// build still sees the full dead-code lint over the writer.
-#[cfg_attr(not(test), allow(dead_code))]
-mod writer;
-// The block builder's first user is slice D's emitter and slice E's strategy, neither of
-// which has landed; unit-tested here, unused in the production build by design. As for
-// `writer`, the exemption is `not(test)`, so test builds keep the full dead-code lint.
+pub use counters::{Counters, GuardStops};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod guard;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod strategy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use strategy::Jit;
+
+/// Where there is no translator, the strategy is the interpreter, counted as the strategy that
+/// stepped everything would count itself.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod portable;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub use portable::Jit;
+// The writer and the block builder are the translator's: on a host with no translator nothing
+// uses them outside their own tests. The exemption is `not(test)`, so every test build still
+// sees the full dead-code lint over them.
 #[cfg_attr(not(test), allow(dead_code))]
 mod block;
+#[cfg_attr(not(test), allow(dead_code))]
+mod writer;
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_jit_reports_that_it_has_no_translator() {
-        assert!(!super::available());
+    fn the_jit_is_available_on_linux_x86_64_and_nowhere_else() {
+        assert_eq!(
+            super::available(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
     }
 }

@@ -6,10 +6,11 @@
 //! Handles into the pool borrow it: an [`Emitter`] holds `&mut`, and a [`CodeRef`] is born
 //! from that borrow, so any live handle freezes the pool — no new region, rotation, or drop
 //! while a region is open or an entry address is alive. The borrow checker, not a runtime
-//! book, enforces that executed bytes back a live mapping. A translator that caches entry
-//! addresses over many regions (slice E) will need its own lifetime plan over the raw
-//! addresses; the pool's public promise is narrower: an address handed out stays mapped and
-//! executable while the `CodeRef` that carries it lives.
+//! book, enforces that executed bytes back a live mapping. A translator that keeps code across
+//! calls keeps no address at all: it keeps a [`Slot`], a plain value that names a sealed region
+//! and the mapping it was sealed in, and [`CodePool::checkout`] turns it back into a handle that
+//! borrows the pool. The pool's public promise is narrower: an address handed out stays mapped
+//! and executable while the `CodeRef` that carries it lives.
 //!
 //! The unwritten tail of every sealed region is a trap: `seal` fills the bytes between the
 //! write position and the end of the region's reserved pages with `int3` before making them
@@ -24,9 +25,12 @@ use std::ptr::NonNull;
 
 use crate::writer::{Writer, WriterError};
 
-/// The pool's own failure values. Refused memory goes to the interpreter (plan answer 8);
+/// The pool's own failure values. Refused memory goes to the interpreter;
 /// none of these is fatal, and producing one must not leave a half-protected page behind.
+// The fields below are read through `Debug`, which dead-code analysis ignores: they say what
+// went wrong to a caller or a test that prints the error.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) enum PoolError {
     /// `mmap` refused a mapping (new pool or fill-rotate). No mapping was taken.
     MapFailed,
@@ -50,6 +54,22 @@ pub(crate) enum PoolError {
     Writer(WriterError),
 }
 
+/// Names a sealed region and the mapping it was sealed in: a plain value, with no address and
+/// no pointer, that cannot outlive a borrow. The fields are private, so only [`CodeRef::slot`]
+/// makes one, and [`CodePool::checkout`] hands the region back only while the pool still holds
+/// the mapping the slot was made in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot {
+    /// Bytes from the start of the mapping to the region's first byte.
+    offset: usize,
+    /// The mapping this region was sealed in.
+    generation: u64,
+}
+
+/// Mappings taken so far by every pool in the process, so that no two mappings ever carry the
+/// same generation, in one pool or in two.
+static MAPPINGS_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Owns one fixed mapping. Regions are carved forward from it and sealed behind the write
 /// position; when the mapping is full, it is unmapped and replaced.
 pub(crate) struct CodePool {
@@ -63,6 +83,8 @@ pub(crate) struct CodePool {
     /// `sealed_pages <= used_pages`, and the pool never writes below `sealed_pages`.
     sealed_pages: usize,
     rotations: usize,
+    /// The generation of the current mapping; 0 while the pool holds none.
+    generation: u64,
     #[cfg(test)]
     fail_next_mmap: bool,
     #[cfg(test)]
@@ -76,6 +98,8 @@ pub(crate) struct Emitter<'p> {
     /// Pointer to the region's first byte: page-aligned, derived from the mapping's
     /// `NonNull`, inside the mapping's allocation.
     ptr: NonNull<u8>,
+    /// Bytes from the start of the mapping to `ptr`.
+    offset: usize,
     pages: usize,
     writer: Writer<'p>,
 }
@@ -85,6 +109,8 @@ pub(crate) struct Emitter<'p> {
 /// and the bytes the entry points at stay mapped and executable.
 pub(crate) struct CodeRef<'p> {
     ptr: NonNull<u8>,
+    /// Where it sits in the mapping and which mapping, for [`CodeRef::slot`].
+    slot: Slot,
     _pool: PhantomData<&'p CodePool>,
 }
 
@@ -105,6 +131,7 @@ impl CodePool {
             used_pages: 0,
             sealed_pages: 0,
             rotations: 0,
+            generation: 0,
             #[cfg(test)]
             fail_next_mmap: false,
             #[cfg(test)]
@@ -138,6 +165,7 @@ impl CodePool {
         }
         let base = self.base.ok_or(PoolError::MapFailed)?;
         let first_page = self.used_pages;
+        let page_size = self.page_size;
         self.used_pages += pages;
         // SAFETY: the region pointer is derived from the mapping's `NonNull` at an offset
         // inside the allocation, so it is non-null, and provenance flows from `mmap` through
@@ -157,6 +185,7 @@ impl CodePool {
         Ok(Emitter {
             pool: self,
             ptr,
+            offset: first_page * page_size,
             pages,
             writer: Writer::new(buf),
         })
@@ -164,10 +193,12 @@ impl CodePool {
 
     /// The mapping's base address, for tests that inspect placement — an address to compare,
     /// not a callable.
+    #[cfg(test)]
     pub(crate) fn base_addr(&self) -> Option<usize> {
         self.base.map(|b| b.addr().get())
     }
 
+    #[cfg(test)]
     pub(crate) fn page_size(&self) -> usize {
         self.page_size
     }
@@ -176,6 +207,35 @@ impl CodePool {
     /// fresh mapping taken after a remap that failed.
     pub(crate) fn rotations(&self) -> usize {
         self.rotations
+    }
+
+    /// The current mapping's generation: every mapping the process takes gets a new one, so a
+    /// [`Slot`] made in one mapping never names a region of another, rotated or remapped, and
+    /// never one of another pool's.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Hand back the sealed region `slot` names, or `None` when the pool no longer holds the
+    /// mapping the slot was sealed in. The handle borrows the pool: while it lives nothing can
+    /// rotate, remap or drop it, and it cannot be carried into the next block.
+    pub(crate) fn checkout(&self, slot: Slot) -> Option<CodeRef<'_>> {
+        let base = self.base?;
+        // A slot is made only for a sealed region of the mapping that carries its generation,
+        // and pages sealed within a mapping never unseal, so a slot that passes both checks
+        // names exactly the bytes that were sealed under it.
+        if slot.generation != self.generation || slot.offset >= self.sealed_pages * self.page_size {
+            return None;
+        }
+        // SAFETY: `slot.offset` is inside the pages this mapping has sealed, so the pointer
+        // stays inside the mapping and is derived from its `NonNull`.
+        let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().add(slot.offset)) };
+        Some(CodeRef {
+            ptr,
+            slot,
+            _pool: PhantomData,
+        })
     }
 
     /// Take a fresh read-write mapping, resetting the write position. Assumes no mapping is
@@ -206,6 +266,7 @@ impl CodePool {
         self.base = Some(base);
         self.used_pages = 0;
         self.sealed_pages = 0;
+        self.generation = MAPPINGS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         #[cfg(test)]
         map_counted();
         Ok(())
@@ -251,6 +312,7 @@ impl<'p> Emitter<'p> {
     }
 
     /// Virtual address of the region's first byte, for tests that compare placement.
+    #[cfg(test)]
     pub(crate) fn addr(&self) -> usize {
         self.ptr.as_ptr() as usize
     }
@@ -299,6 +361,10 @@ impl<'p> Emitter<'p> {
         self.pool.sealed_pages += self.pages;
         Ok(CodeRef {
             ptr: self.ptr,
+            slot: Slot {
+                offset: self.offset,
+                generation: self.pool.generation,
+            },
             _pool: PhantomData,
         })
     }
@@ -306,6 +372,7 @@ impl<'p> Emitter<'p> {
 
 impl<'p> CodeRef<'p> {
     /// Virtual address of the entry, for tests that compare placement.
+    #[cfg(test)]
     pub(crate) fn addr(&self) -> usize {
         self.ptr.as_ptr() as usize
     }
@@ -321,8 +388,13 @@ impl<'p> CodeRef<'p> {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
     }
 
+    /// The token to keep in place of the address.
+    pub(crate) fn slot(&self) -> Slot {
+        self.slot
+    }
+
     /// Enter the sealed region: one function taking a pointer to the context struct, System
-    /// V convention, returning nothing — the shape the plan fixes for a block. Calling
+    /// V convention, returning nothing — the shape of a block. Calling
     /// through `&self` is deliberate: this crate hands out no callable pointer; `invoke`
     /// is the only entry into generated code (the test-facing `addr` returns an address
     /// for inspection, not a callable), and it needs the borrow that keeps the mapping
@@ -338,7 +410,7 @@ impl<'p> CodeRef<'p> {
         // `r12`-`r15`, and `rsp` (except transiently within their own `call`/`ret`
         // pairs), leave the bytes below `rsp` (the red zone) alone, and leave the
         // direction flag as found — clear, per SysV. These obligations are enforced by
-        // convention on slice D's emitter; the self-tests honour them, and the
+        // convention on the emitter; the self-tests honour them, and the
         // caller-saved mov chain there is the pattern. `C` — what the pointer argument
         // means — is also the caller's contract.
         let entry: extern "sysv64" fn(*mut C) = unsafe {
@@ -391,6 +463,8 @@ impl CodePool {
     }
 }
 
+#[cfg(test)]
+mod slot_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

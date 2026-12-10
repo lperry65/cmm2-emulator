@@ -13,20 +13,21 @@ M0 builds no code generator. It builds what every later milestone stands on:
   an `ExecutionStrategy`, and the strategy `Cpu::run_until`, `run` and `run_traced` use is the
   interpreter, one instruction per block. The run loop keeps its own work: the instruction limit,
   `stop_at`, the lockup check and the trace. Nothing in the core behaves differently.
-- A new crate, `cmm2-jit`, over the core's public API. Its only strategy is `Stub`, which hands
-  every instruction back to the interpreter with `Cpu::step`. As of M1 slice B the crate carries
-  a host module, compiled only for Linux x86-64, that maps executable memory under the
-  write-then-execute discipline its module docs state, and every use of `unsafe` in the crate
-  lives inside it;
-  the `Stub` still runs no translated code. That module now also emits x86-64 for the
-  data-processing instructions and for the branch that ends a block, and can run one such block
-  over a machine, which the test suite checks against the interpreter instruction by
-  instruction. A `BX` or `BLX` to an address with bit 0 clear is left to the interpreter, which
-  sets EPSR.T from that bit. A translated `BX` or `BLX` to an odd address does not write T at
-  all, which is correct only while T is 1 at block entry; the entry check of the strategy will
-  have to require that. `cmm2_jit::available()` reports
-  false on every host, because no strategy chooses and runs blocks yet; the Linux x86-64
-  configuration sits behind its own `cfg` gate, and every other host keeps the interpreter.
+- A new crate, `cmm2-jit`, over the core's public API. It has two strategies. `Stub` hands every
+  instruction back to the interpreter with `Cpu::step`. `Jit` is the translating one: on Linux
+  x86-64 a host module maps executable memory under the write-then-execute discipline its module
+  docs state (every use of `unsafe` in the crate lives inside it), emits x86-64 for the
+  data-processing instructions and for the branch that ends a block, and runs one such block over
+  a machine, which the test suite checks against the interpreter instruction by instruction. A
+  `BX` or `BLX` to an address with bit 0 clear is left to the interpreter, which sets EPSR.T from
+  that bit. A translated `BX` or `BLX` to an odd address does not write T at all, which is
+  correct only while T is 1 at block entry, so `Jit` checks at every block entry that it is.
+  `Jit` also checks that nothing timed or interrupt-driven can fire inside the block, and keeps a
+  cache of the blocks it has built; every instruction it does not run natively, and every moment
+  the check refuses, is one `Cpu::step`. `cmm2_jit::available()` reports true on Linux x86-64 and
+  false on every other host, which keeps the interpreter; the Linux x86-64 configuration sits
+  behind its own `cfg` gate. Nothing in the emulator itself uses `Jit` yet: the front end still
+  runs the interpreter.
 - A lockstep harness, `cmm2_core::oracle::Lockstep`, which runs two machines built from the same
   firmware in lockstep, one under the interpreter and one under a JIT strategy. It compares the
   registers, the flags and the IT state, the FP registers and FPSCR, the instruction and cycle

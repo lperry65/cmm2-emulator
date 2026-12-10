@@ -194,8 +194,8 @@ with nothing built now that rules out Windows x86-64 or an ARM host later. On fl
 answer goes against the study's recommendation: exact-but-slow is not good enough to ship, so
 native SSE2 floating point with Arm's exact results is part of milestone 4. I have built M0, the
 seam and the comparison harness: the interpreter and a JIT strategy run the same firmware in
-lockstep and are compared, and `cmm2-jit`'s only strategy is a stub, so no translated code runs
-yet.
+lockstep and are compared, and `cmm2-jit`'s strategy translates the covered integer instructions
+and branches and runs them under that harness; the emulator itself still runs the interpreter.
 
 ## Windows
 

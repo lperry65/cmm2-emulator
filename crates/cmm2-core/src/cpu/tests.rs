@@ -1417,6 +1417,50 @@ fn the_sleeping_view_follows_wfi_and_the_wake_into_the_handler() {
     assert_eq!(cpu.memory().read32(0x2400_0000), 1); // second route: the handler ran
 }
 
+/// A program that loads `target` into r0 and branches to it with `bx r0`, with an `svc #0` at
+/// the offset `0x20` and a `b .` for the SVC handler after it.
+fn bx_then_svc(target: u32) -> Cpu {
+    let mut ops: Vec<Op> = vec![Load(0, 0), Raw(0x4700)];
+    ops.extend((0..14).map(|_| Raw(0xBF00)));
+    ops.extend([Raw(0xDF00), Raw(SPIN_HERE)]);
+    let code = assemble(&ops, &[target]);
+    let mut words = vec![0u32; 64];
+    words[0] = SP;
+    words[1] = CODE | 1;
+    words[11] = (CODE + 0x22) | 1;
+    let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    bytes.extend(code.iter().flat_map(|h| h.to_le_bytes()));
+    let firmware = Firmware::from_bytes(bytes).unwrap().with_profile(&B5);
+    Cpu::new(&firmware, MemoryMap::new(), Irqs::new()).unwrap()
+}
+
+/// The xPSR the exception entry of the `svc` pushed, read from the stack.
+fn stacked_xpsr(cpu: &mut Cpu) -> u32 {
+    let sp = cpu.sp();
+    cpu.read32(sp + 28)
+}
+
+#[test]
+fn the_thumb_state_view_follows_the_bx_and_agrees_with_the_stacked_xpsr() {
+    for (target, thumb) in [(CODE + 0x20 + 1, true), (CODE + 0x20, false)] {
+        let mut cpu = bx_then_svc(target);
+        assert!(cpu.epsr_t(), "the core starts in Thumb state");
+        cpu.step(); // ldr r0
+        assert!(cpu.epsr_t());
+        cpu.step(); // bx r0: an odd target sets T, an even one clears it
+        assert_eq!(cpu.pc(), CODE + 0x20);
+        assert_eq!(cpu.epsr_t(), thumb, "target {target:#x}");
+        // Second route: the exception entry of the svc pushes the xPSR as it was, T included.
+        cpu.step(); // svc #0
+        assert_eq!(
+            stacked_xpsr(&mut cpu) >> 24 & 1 == 1,
+            thumb,
+            "the stacked xPSR of target {target:#x}"
+        );
+        assert_eq!(cpu.pc(), CODE + 0x22, "the handler ran");
+    }
+}
+
 #[test]
 fn the_systick_expiry_view_agrees_with_the_per_cycle_loop() {
     let mut cpu = cpu(&NOPS);
@@ -2248,7 +2292,7 @@ fn the_size_error_says_when_the_file_is_the_size_of_another_releases() {
     assert!(!message.contains("another release"), "{message}");
 }
 
-// —— GuestInstr::shape (M1 slice C): the operation vocabulary the block builder classifies
+// —— GuestInstr::shape: the operation vocabulary the block builder classifies
 // against, and the SP/PC operand fact. These build the core's decoded forms directly — the
 // second route — so the mapping is pinned independently of any fetch.
 

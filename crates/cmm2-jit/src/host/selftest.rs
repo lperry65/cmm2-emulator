@@ -10,7 +10,7 @@
 //! to the context struct in `rdi`, no result. A block may clobber only the caller-saved
 //! registers — `rax`, `rcx`, `rdx`, `rsi`, `rdi`, `r8`-`r11` and the flags — and must leave
 //! `rbx`, `rbp`, `r12`-`r15`, `rsp` and the direction flag as it found them; every snippet
-//! here honours that, because the tests are the pattern slice D's emitter copies. The last
+//! here honours that, because the tests are the pattern the emitter copies. The last
 //! test shows a snippet touching nothing within reach of the byte guards packed around its
 //! struct.
 

@@ -1,13 +1,22 @@
 //! The lockstep harness on small Thumb programs assembled by hand, as the core's own tests
-//! assemble them: two machines from the same image, one under the interpreter and one under the
-//! stub JIT.
+//! assemble them: two machines from the same image, one under the interpreter and one under a
+//! JIT strategy, either the stub, which steps everything, or the real `Jit`.
 //!
 //! Each planted mutation must be caught at the boundary it was planted at, and the report must
 //! name the field. The offsets and opcodes were checked with the core's tests.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use cmm2_core::oracle::{Config, Difference, FaultRegister, Lockstep, Mutation};
-use cmm2_core::{Cpu, ExecutionStrategy, FLASH_BASE, Fault, Firmware, Irqs, MemoryMap, Stop};
-use cmm2_jit::Stub;
+use cmm2_core::{
+    Clock, Cpu, ExecutionStrategy, FLASH_BASE, FLASH_REGS_BASE, FLASH_REGS_SIZE, Fault, Firmware,
+    FlashController, Irqs, MemoryMap, Peripheral, Stop,
+};
+use cmm2_jit::{Counters, Jit, Stub};
+
+#[path = "lockstep/programs.rs"]
+mod programs;
 
 const CODE: u32 = FLASH_BASE + 0x100;
 const SP: u32 = 0x2000_8000;
@@ -346,4 +355,726 @@ fn two_runs_that_stop_differently_are_caught() {
     let difference = pair.run(3).unwrap_err();
     let text = difference.to_string();
     assert!(text.contains("stopped differently"), "{text}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The real strategy, against the interpreter.
+// ---------------------------------------------------------------------------------------------
+
+/// AXI SRAM, where the programs that run from RAM are loaded and where `Cpu` is made to reset.
+const AXI: u32 = 0x2400_0000;
+/// DTCM, which the core owns and the strategy never caches.
+const DTCM: u32 = 0x2000_0000;
+/// Where the device that records its tick is mapped.
+const TICKER: u32 = 0x5801_0000;
+/// Bank 2 sector 7 of the flash, as an offset into the image.
+const FAR_SECTOR: usize = 0x1E_0000;
+
+/// The strategy behind a handle, so that a test can read its counters after the run.
+struct Shared(Rc<RefCell<Jit>>);
+
+impl ExecutionStrategy for Shared {
+    fn run_block(&mut self, cpu: &mut Cpu, budget: u64, stop_at: Option<u32>) -> Option<Fault> {
+        self.0.borrow_mut().run_block(cpu, budget, stop_at)
+    }
+}
+
+/// A device that notes the cycle it was ticked at, and returns it when read.
+struct Ticker {
+    clock: Clock,
+    ticked_at: Rc<Cell<u64>>,
+}
+
+impl Peripheral for Ticker {
+    fn read(&mut self, _offset: u32, _size: u8) -> u32 {
+        self.ticked_at.get() as u32
+    }
+
+    fn write(&mut self, _offset: u32, _size: u8, _value: u32) {}
+
+    fn tick(&mut self) {
+        self.ticked_at.set(self.clock.now());
+    }
+}
+
+/// What a program needs around it: where it starts, the vectors it fills in, code to load into
+/// AXI SRAM, and a device to arm.
+#[derive(Clone, Default)]
+struct Setup {
+    /// The code at `CODE` in flash.
+    flash: Vec<u16>,
+    /// Code loaded into AXI SRAM on both machines.
+    ram: Vec<u16>,
+    /// Vector table entries as (index, address).
+    vectors: Vec<(usize, u32)>,
+    /// Code placed at the start of bank 2 sector 7 of the flash.
+    far: Vec<u16>,
+    /// Maps the flash controller, so the guest can erase.
+    controller: bool,
+    /// Maps the ticker and asks for a wake this many cycles after the machine is made.
+    wake_after: Option<u64>,
+}
+
+impl Setup {
+    fn flash(code: &[u16]) -> Setup {
+        Setup {
+            flash: code.to_vec(),
+            ..Setup::default()
+        }
+    }
+
+    /// Code in AXI SRAM, reached from flash by `ldr r0,[pc,#4]; bx r0`: the reset vector must
+    /// point into the image.
+    fn ram(code: &[u16]) -> Setup {
+        Setup {
+            flash: vec![0x4801, 0x4700, 0xE7FE, 0x0000, 0x0001, 0x2400],
+            ram: code.to_vec(),
+            ..Setup::default()
+        }
+    }
+
+    fn vector(mut self, index: usize, address: u32) -> Setup {
+        self.vectors.push((index, address));
+        self
+    }
+
+    fn firmware(&self) -> Firmware {
+        let mut words = vec![0u32; 64];
+        words[0] = SP;
+        words[1] = CODE | 1;
+        for &(index, address) in &self.vectors {
+            words[index] = address | 1;
+        }
+        let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        bytes.extend(self.flash.iter().flat_map(|half| half.to_le_bytes()));
+        if !self.far.is_empty() {
+            bytes.resize(FAR_SECTOR, 0xFF);
+            bytes.extend(self.far.iter().flat_map(|half| half.to_le_bytes()));
+        }
+        Firmware::from_bytes(bytes).unwrap()
+    }
+
+    /// One machine, and the cell its ticker writes.
+    fn machine(&self, firmware: &Firmware) -> (Cpu, Rc<Cell<u64>>) {
+        let ticked_at = Rc::new(Cell::new(0));
+        let mut memory = MemoryMap::new();
+        memory.map_unmodelled_peripherals().unwrap();
+        let clock = memory.clock();
+        let irqs = Irqs::new();
+        if self.controller {
+            let controller = FlashController::new(irqs.clone(), memory.flash_ops());
+            memory
+                .map_peripheral(FLASH_REGS_BASE, FLASH_REGS_SIZE, Box::new(controller))
+                .unwrap();
+        }
+        if self.wake_after.is_some() {
+            let ticker = Ticker {
+                clock: clock.clone(),
+                ticked_at: ticked_at.clone(),
+            };
+            memory
+                .map_peripheral(TICKER, 0x100, Box::new(ticker))
+                .unwrap();
+        }
+        let cpu = Cpu::new(firmware, memory, irqs).unwrap();
+        if !self.ram.is_empty() {
+            let bytes: Vec<u8> = self
+                .ram
+                .iter()
+                .flat_map(|half| half.to_le_bytes())
+                .collect();
+            cpu.memory().load(AXI, &bytes).unwrap();
+        }
+        if let Some(after) = self.wake_after {
+            clock.wake_at(cpu.cycle_count() + after);
+        }
+        (cpu, ticked_at)
+    }
+}
+
+/// The interpreter's machine against the real strategy's, and the strategy to read afterwards.
+struct Pair {
+    lockstep: Lockstep<Shared>,
+    jit: Rc<RefCell<Jit>>,
+    interpreter_ticked: Rc<Cell<u64>>,
+    jit_ticked: Rc<Cell<u64>>,
+}
+
+impl Pair {
+    fn new(setup: &Setup, block: u64) -> Pair {
+        Pair::with(setup, block, Jit::new())
+    }
+
+    fn with(setup: &Setup, block: u64, jit: Jit) -> Pair {
+        let firmware = setup.firmware();
+        let (interpreter, interpreter_ticked) = setup.machine(&firmware);
+        let (machine, jit_ticked) = setup.machine(&firmware);
+        let jit = Rc::new(RefCell::new(jit));
+        Pair {
+            lockstep: Lockstep::new(
+                interpreter,
+                machine,
+                Shared(jit.clone()),
+                Config {
+                    block,
+                    ram_every: 16,
+                },
+            ),
+            jit,
+            interpreter_ticked,
+            jit_ticked,
+        }
+    }
+
+    /// Runs `instructions` more with no difference, and checks what must hold of every run:
+    /// every instruction was a native one or a step, and nothing went wrong inside.
+    fn run(&mut self, instructions: u64) -> cmm2_core::oracle::Report {
+        let report = self.lockstep.run(instructions).expect("no difference");
+        let counters = self.counters();
+        assert_eq!(
+            counters.native_instructions + counters.steps(),
+            self.lockstep.jit().instruction_count(),
+            "{counters:?}"
+        );
+        assert_eq!(counters.internal_errors, 0, "{counters:?}");
+        assert_eq!(
+            self.lockstep.interpreter().instruction_count(),
+            self.lockstep.jit().instruction_count()
+        );
+        report
+    }
+
+    fn counters(&self) -> Counters {
+        self.jit.borrow().counters()
+    }
+
+    fn reg(&self, n: usize) -> u32 {
+        assert_eq!(
+            self.lockstep.interpreter().reg(n),
+            self.lockstep.jit().reg(n)
+        );
+        self.lockstep.jit().reg(n)
+    }
+}
+
+const BLOCK_SIZES: [u64; 7] = [1, 2, 3, 5, 8, 16, 32];
+
+#[test]
+fn the_small_programs_agree_at_every_block_size() {
+    let mut stores = STORES.to_vec();
+    stores.extend(STORES_POOL);
+    let programs: [(&[u16], u64); 5] = [
+        (&ARITH, 9),
+        (&CARRY, 6),
+        (&stores, 20),
+        (&PERIPHERAL, 10),
+        (&UNDEFINED, 10),
+    ];
+    for (code, instructions) in programs {
+        for block in BLOCK_SIZES {
+            let mut pair = Pair::new(&Setup::flash(code), block);
+            pair.run(instructions);
+        }
+    }
+}
+
+#[test]
+fn a_short_program_runs_natively_once_it_is_translated_and_the_counts_say_so() {
+    let mut pair = Pair::new(&Setup::flash(&ARITH), 32);
+    let report = pair.run(9);
+    assert_eq!(report.instructions, 9);
+    let counters = pair.counters();
+    // The three instructions are one block, and `b .` alone is another that runs six times.
+    if cmm2_jit::available() {
+        assert_eq!(counters.translations, 2, "{counters:?}");
+        assert_eq!(counters.native_blocks, 7, "{counters:?}");
+        assert_eq!(counters.native_instructions, 9, "{counters:?}");
+        assert_eq!(counters.steps(), 0, "{counters:?}");
+    }
+    assert_eq!(pair.reg(0), 7);
+}
+
+#[test]
+fn a_block_that_does_not_fit_what_the_run_has_left_is_stepped_and_never_overruns() {
+    // With one instruction a block, the block of three and the block of two that follows it
+    // are both longer than the budget and are stepped; the one-instruction `b .` runs natively.
+    let mut pair = Pair::new(&Setup::flash(&ARITH), 1);
+    pair.run(9);
+    let counters = pair.counters();
+    if cmm2_jit::available() {
+        assert_eq!(counters.steps_budget, 2, "{counters:?}");
+        assert_eq!(counters.native_instructions, 7, "{counters:?}");
+    }
+    // Odd sizes put a boundary in the middle of the long loops below.
+    for block in [2, 5, 7] {
+        let mut pair = Pair::new(&Setup::flash(&programs::MIXED), block);
+        pair.run(150);
+        assert_eq!(pair.counters().internal_errors, 0);
+    }
+}
+
+#[test]
+fn a_program_that_hands_back_and_resumes_agrees_with_the_interpreter() {
+    let mut pair = Pair::new(&Setup::flash(&programs::MIXED), 32);
+    pair.run(300);
+    assert_eq!(pair.reg(4), 20);
+    let counters = pair.counters();
+    // One store in each of the twenty turns, each of them the interpreter's, and each moving the
+    // generation, so each turn builds its blocks again.
+    if cmm2_jit::available() {
+        assert_eq!(counters.steps_uncovered, 20, "{counters:?}");
+        assert!(counters.cache_flushes >= 19, "{counters:?}");
+        assert!(counters.native_blocks >= 40, "{counters:?}");
+        assert_eq!(counters.guard.total(), 0, "{counters:?}");
+    }
+}
+
+#[test]
+fn a_loop_that_branches_and_falls_through_agrees_and_runs_without_a_step() {
+    let mut pair = Pair::new(&Setup::flash(&programs::CONDLOOP), 1000);
+    pair.run(80);
+    assert_eq!(pair.reg(0), 10);
+    assert_eq!(pair.reg(1), 9);
+    let counters = pair.counters();
+    // Five blocks, each translated once: the start, the two halves of the loop, the skip and the
+    // spin. Nothing stores, so nothing is built again.
+    if cmm2_jit::available() {
+        assert_eq!(counters.translations, 5, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
+        assert_eq!(counters.steps(), 0, "{counters:?}");
+        assert_eq!(counters.native_instructions, 80, "{counters:?}");
+    }
+}
+
+#[test]
+fn an_it_block_is_stepped_by_the_interpreter_until_its_state_is_zero() {
+    let mut pair = Pair::new(&Setup::flash(&programs::IT_BLOCK), 32);
+    pair.run(14);
+    assert_eq!(pair.reg(4), 6);
+    assert_eq!(pair.reg(5), 6);
+    let counters = pair.counters();
+    // `moveq` and `movne` each run with the state not zero; `ite` itself is not on the list.
+    if cmm2_jit::available() {
+        assert_eq!(counters.guard.it_state, 2, "{counters:?}");
+        assert_eq!(counters.steps_uncovered, 1, "{counters:?}");
+        // The cache remembers that the instruction at `ite` is the interpreter's, and the four
+        // instructions in front of it are a block.
+        assert!(pair.jit.borrow().cached(CODE + 8));
+        assert!(pair.jit.borrow().cached(CODE));
+    }
+}
+
+#[test]
+fn a_loop_in_axi_sram_agrees_and_translating_it_logs_nothing() {
+    let mut pair = Pair::new(&Setup::ram(&programs::AXI_LOOP), 32);
+    let report = pair.run(300);
+    assert_eq!(report.device_accesses, 0);
+    let counters = pair.counters();
+    if cmm2_jit::available() {
+        assert!(counters.native_blocks > 40, "{counters:?}");
+        // The only instruction the interpreter ran is the `ldr` that reaches the RAM.
+        assert_eq!(counters.steps_uncovered, 1, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
+    }
+}
+
+#[test]
+fn a_loop_in_axi_sram_that_touches_a_device_logs_the_same_accesses() {
+    let mut pair = Pair::new(&Setup::ram(&programs::AXI_DEVICE), 32);
+    let report = pair.run(400);
+    assert_eq!(report.device_accesses, 50);
+    if cmm2_jit::available() {
+        assert!(pair.counters().native_blocks > 40, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn code_that_patches_itself_in_axi_sram_is_translated_again() {
+    let mut pair = Pair::new(&Setup::ram(&programs::AXI_PATCH), 32);
+    pair.run(150);
+    // Five turns of one, then seven of three: a block kept across the patch would add one.
+    assert_eq!(pair.reg(0), 26);
+    if cmm2_jit::available() {
+        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn code_in_dtcm_is_never_cached_and_the_run_still_matches() {
+    let mut pair = Pair::new(&Setup::flash(&programs::DTCM_COPY), 32);
+    pair.run(200);
+    assert_eq!(pair.reg(0), 26, "the patched loop in DTCM");
+    let first = pair.counters();
+    for address in (DTCM + 0x100..DTCM + 0x120).step_by(2) {
+        assert!(!pair.jit.borrow().cached(address), "{address:#x}");
+    }
+    pair.run(200);
+    let second = pair.counters();
+    for address in (DTCM + 0x100..DTCM + 0x120).step_by(2) {
+        assert!(!pair.jit.borrow().cached(address), "{address:#x}");
+    }
+    // Nothing of DTCM was translated or run natively, however long it ran there.
+    if cmm2_jit::available() {
+        assert_eq!(second.translations, first.translations, "{second:?}");
+        assert_eq!(second.native_blocks, first.native_blocks, "{second:?}");
+        assert!(
+            second.steps_uncovered >= first.steps_uncovered + 200,
+            "{second:?}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_round_trip_through_a_software_trigger_agrees() {
+    let setup = Setup::flash(&programs::HANDLER).vector(16 + 5, programs::HANDLER_HANDLER);
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(150);
+    assert_eq!(pair.reg(8), 6, "the handler ran six times");
+    let counters = pair.counters();
+    // Each return is a `bx lr` in handler mode, which is the interpreter's exception return.
+    if cmm2_jit::available() {
+        assert_eq!(counters.guard.handler_mode, 6, "{counters:?}");
+    }
+    assert!(!pair.lockstep.jit().mask_state().handler_mode);
+}
+
+#[test]
+fn a_device_that_wakes_inside_a_native_block_is_ticked_when_the_interpreter_ticks_it() {
+    let mut setup = Setup::flash(&programs::WAKE);
+    setup.wake_after = Some(12);
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(40);
+    assert_ne!(pair.interpreter_ticked.get(), 0, "the device was ticked");
+    assert_eq!(pair.jit_ticked.get(), pair.interpreter_ticked.get());
+    assert_eq!(pair.reg(7), pair.interpreter_ticked.get() as u32);
+    if cmm2_jit::available() {
+        assert!(pair.counters().guard.wake > 0, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn a_systick_that_expires_inside_a_native_block_is_taken_where_the_interpreter_takes_it() {
+    // With TICKINT the expiry pends the handler, which counts in r8; without it, COUNTFLAG is
+    // the only thing that changes, and the harness compares it.
+    for (program, handler, interrupts) in [
+        (
+            &programs::SYSTICK_INT[..],
+            programs::SYSTICK_INT_HANDLER,
+            true,
+        ),
+        (
+            &programs::SYSTICK_FLAG[..],
+            programs::SYSTICK_FLAG_HANDLER,
+            false,
+        ),
+    ] {
+        let setup = Setup::flash(program).vector(15, handler);
+        let mut pair = Pair::new(&setup, 32);
+        pair.run(560);
+        let counters = pair.counters();
+        if cmm2_jit::available() {
+            assert!(counters.guard.systick > 10, "{counters:?}");
+            assert!(counters.native_blocks > 10, "{counters:?}");
+        }
+        assert_eq!(
+            pair.reg(8) > 5,
+            interrupts,
+            "the handler ran {} times",
+            pair.reg(8)
+        );
+    }
+}
+
+#[test]
+fn a_run_with_a_stop_address_steps_and_both_machines_stop_at_the_same_place() {
+    let stop = CODE + 0x0a;
+    let firmware = image(&programs::STOP_AT);
+    let (mut interpreter, mut jit_machine) = (machine(&firmware), machine(&firmware));
+    let mut jit = Jit::new();
+    let a = interpreter.run_until(100, Some(stop));
+    let b = jit_machine.run_until_with(100, Some(stop), &mut jit);
+    assert_eq!(a, Stop::Address(stop));
+    assert_eq!(b, Stop::Address(stop));
+    assert_eq!(interpreter.reg(0), jit_machine.reg(0));
+    assert_eq!(
+        interpreter.instruction_count(),
+        jit_machine.instruction_count()
+    );
+    assert_eq!(interpreter.cycle_count(), jit_machine.cycle_count());
+    let counters = jit.counters();
+    assert_eq!(counters.native_blocks, 0, "{counters:?}");
+    if cmm2_jit::available() {
+        assert_eq!(counters.guard.stop_at, 5, "{counters:?}");
+    }
+    // The same run with no stop address does run natively.
+    let mut free = machine(&firmware);
+    let mut jit = Jit::new();
+    free.run_until_with(100, None, &mut jit);
+    assert_eq!(jit.counters().native_blocks > 0, cmm2_jit::available());
+}
+
+#[test]
+fn a_branch_to_an_even_address_is_followed_by_steps_until_thumb_state_is_back() {
+    let mut pair = Pair::new(&Setup::flash(&programs::T_CLEAR), 32);
+    pair.run(30);
+    assert_eq!(pair.reg(4), 9);
+    let counters = pair.counters();
+    // `movs`, `movs`, `adds`, `ldr` and `bx` at the even address, each stepped with T clear.
+    if cmm2_jit::available() {
+        assert_eq!(counters.guard.thumb_clear, 5, "{counters:?}");
+        // The first `bx` left the block in front of its own instruction, for the interpreter.
+        assert_eq!(counters.steps_bail, 1, "{counters:?}");
+    }
+}
+
+#[test]
+fn a_pool_too_small_for_the_run_rotates_and_the_result_is_the_same() {
+    let mut pair = Pair::with(
+        &Setup::flash(&programs::CHAIN),
+        32,
+        Jit::with_pool_bytes(16 * 1024),
+    );
+    pair.run(400);
+    assert_eq!(pair.reg(0), 200);
+    let counters = pair.counters();
+    if cmm2_jit::available() {
+        assert!(counters.pool_rotations > 10, "{counters:?}");
+        assert!(
+            counters.cache_flushes >= counters.pool_rotations,
+            "{counters:?}"
+        );
+        assert!(counters.native_blocks > 150, "{counters:?}");
+    }
+}
+
+#[test]
+fn a_line_raised_in_the_middle_of_a_run_is_taken_by_steps_and_the_run_agrees() {
+    let setup = Setup::flash(&programs::HANDLER).vector(16 + 5, programs::HANDLER_HANDLER);
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(10);
+    let before = pair.counters().guard.interrupt;
+    pair.lockstep.interpreter().irqs().raise(5);
+    pair.lockstep.jit().irqs().raise(5);
+    pair.run(140);
+    // One step hands the line to the interrupt controller, and the exception it pends cannot
+    // be taken until the handler that is running returns: every step meanwhile is refused.
+    if cmm2_jit::available() {
+        assert!(
+            pair.counters().guard.interrupt - before >= 2,
+            "{:?}",
+            pair.counters()
+        );
+    }
+    assert_eq!(
+        pair.reg(8),
+        7,
+        "six triggers of the program's own and the line"
+    );
+}
+
+#[test]
+fn a_core_that_sleeps_in_wfi_is_stepped_until_it_wakes_and_the_run_agrees() {
+    let setup = Setup::flash(&programs::WFI_SYSTICK).vector(15, programs::WFI_SYSTICK_HANDLER);
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(120);
+    assert_eq!(pair.reg(4), 5);
+    // One SysTick handler for each wfi, and more where the counter expired between them.
+    assert!(pair.reg(8) >= 5, "the handler ran {} times", pair.reg(8));
+    let counters = pair.counters();
+    if cmm2_jit::available() {
+        assert!(counters.guard.interrupt >= 5, "{counters:?}");
+        assert!(counters.steps_uncovered >= 5, "{counters:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The edge of the two timed terms: a block whose most cycles end exactly on the event.
+// ---------------------------------------------------------------------------------------------
+
+/// Instructions that set SysTick going, in front of the block the legs below look at.
+const BOUNDARY_SETUP: u64 = 7;
+/// Instructions of that block: ten adds and the spin.
+const BOUNDARY_BLOCK: u64 = 11;
+
+fn boundary_setup(reload: u32) -> Setup {
+    let mut code = programs::BOUNDARY.to_vec();
+    code[20] = reload as u16;
+    code[21] = (reload >> 16) as u16;
+    Setup::flash(&code)
+}
+
+/// The interpreter's machine at the block, with what the block takes (the spin is taken).
+fn at_boundary_block(setup: &Setup) -> (Cpu, u64) {
+    let firmware = setup.firmware();
+    let (mut cpu, _) = setup.machine(&firmware);
+    let created = cpu.cycle_count();
+    for _ in 0..BOUNDARY_SETUP {
+        assert_eq!(cpu.step(), None);
+    }
+    assert_eq!(cpu.pc(), CODE + 0x0e);
+    let entry = cpu.cycle_count() - created;
+    (cpu, entry)
+}
+
+/// The cycles the block takes from its first instruction to the end of the spin.
+fn boundary_block_cycles(setup: &Setup) -> u64 {
+    let (mut cpu, _) = at_boundary_block(setup);
+    let start = cpu.cycle_count();
+    for _ in 0..BOUNDARY_BLOCK {
+        assert_eq!(cpu.step(), None);
+    }
+    cpu.cycle_count() - start
+}
+
+/// Runs the block once under the strategy and the same instructions under the interpreter, and
+/// says what the strategy's counters moved by. The two machines must end alike either way.
+fn run_boundary_block(setup: &Setup) -> (Counters, Counters) {
+    let firmware = setup.firmware();
+    let (mut interpreter, _) = setup.machine(&firmware);
+    let (mut machine, _) = setup.machine(&firmware);
+    let mut jit = Jit::new();
+    assert_eq!(
+        machine.run_until_with(BOUNDARY_SETUP, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert_eq!(machine.pc(), CODE + 0x0e);
+    let before = jit.counters();
+    assert_eq!(jit.run_block(&mut machine, 100, None), None);
+    let after = jit.counters();
+    let rest = BOUNDARY_SETUP + BOUNDARY_BLOCK - machine.instruction_count();
+    machine.run_until_with(rest, None, &mut jit);
+    interpreter.run_until(BOUNDARY_SETUP + BOUNDARY_BLOCK, None);
+    assert_eq!(machine.reg(2), interpreter.reg(2));
+    assert_eq!(machine.cycle_count(), interpreter.cycle_count());
+    assert_eq!(machine.instruction_count(), interpreter.instruction_count());
+    (before, after)
+}
+
+#[test]
+fn a_block_that_ends_on_the_systick_expiry_is_refused_and_one_cycle_later_it_runs() {
+    let probe = boundary_setup(0x0012_3456);
+    let cycles = boundary_block_cycles(&probe);
+    let (cpu, _) = at_boundary_block(&probe);
+    let counted = cpu.cycles_to_systick_expiry().expect("SysTick runs");
+    for (edge, refused) in [(0, true), (1, false)] {
+        // The counter falls one a cycle, so the reload moves the expiry by what it moves by.
+        let reload = (0x0012_3456 + cycles + edge - counted) as u32;
+        let setup = boundary_setup(reload);
+        let (cpu, _) = at_boundary_block(&setup);
+        assert_eq!(cpu.cycles_to_systick_expiry(), Some(cycles + edge));
+        let (before, after) = run_boundary_block(&setup);
+        if cmm2_jit::available() {
+            assert_eq!(
+                after.guard.systick - before.guard.systick,
+                u64::from(refused)
+            );
+            assert_eq!(
+                after.native_blocks - before.native_blocks,
+                u64::from(!refused)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_block_that_ends_on_the_next_wake_is_refused_and_one_cycle_later_it_runs() {
+    let base = boundary_setup(0x0012_3456);
+    let cycles = boundary_block_cycles(&base);
+    let (_, entry) = at_boundary_block(&base);
+    for (edge, refused) in [(0, true), (1, false)] {
+        let mut setup = base.clone();
+        setup.wake_after = Some(entry + cycles + edge);
+        let (before, after) = run_boundary_block(&setup);
+        if cmm2_jit::available() {
+            assert_eq!(after.guard.wake - before.guard.wake, u64::from(refused));
+            assert_eq!(
+                after.native_blocks - before.native_blocks,
+                u64::from(!refused)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_region_rewritten_through_the_map_load_runs_as_the_new_code() {
+    // `adds r0,#1; b .-2` in AXI SRAM, run long enough to be cached, then the same two
+    // halfwords rewritten with `adds r0,#5` between two runs.
+    let mut pair = Pair::new(&Setup::ram(&[0x3001, 0xE7FD]), 32);
+    pair.run(20);
+    // r0 starts as the address the prelude branched to.
+    assert_eq!(pair.reg(0) - (AXI | 1), 9);
+    let flushes = pair.counters().cache_flushes;
+    let bytes: Vec<u8> = [0x3005u16, 0xE7FD]
+        .iter()
+        .flat_map(|half| half.to_le_bytes())
+        .collect();
+    for cpu in [pair.lockstep.interpreter(), pair.lockstep.jit()] {
+        cpu.memory().load(AXI, &bytes).unwrap();
+    }
+    pair.run(20);
+    // Ten turns of five: the old block run again would add one.
+    assert_eq!(pair.reg(0) - (AXI | 1), 59);
+    if cmm2_jit::available() {
+        assert!(
+            pair.counters().cache_flushes > flushes,
+            "{:?}",
+            pair.counters()
+        );
+    }
+}
+
+#[test]
+fn flash_the_controller_erases_is_not_run_from_a_block_cached_before() {
+    let mut setup = Setup::flash(&programs::FLASH_ERASE);
+    setup.far = programs::FLASH_SUBROUTINE.to_vec();
+    setup.controller = true;
+    let mut pair = Pair::new(&setup, 32);
+    // The first call adds seven; the erase turns the subroutine into 0xFFFF halfwords, and the
+    // second call faults where a block kept from the first would add seven again.
+    let report = pair.run(60);
+    assert!(matches!(report.stop, Stop::Fault(_)), "{:?}", report.stop);
+    assert_eq!(pair.reg(6), 7);
+    if cmm2_jit::available() {
+        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+        assert!(pair.counters().native_blocks >= 2, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn flash_changed_by_an_operation_the_core_applies_is_not_run_from_a_cached_block() {
+    // No write to the map brings the erase: it is queued from outside, as the controller
+    // queues it, and the core applies it at the end of the next step.
+    let mut setup = Setup::flash(&programs::FLASH_LOOP);
+    setup.far = programs::FLASH_SUBROUTINE.to_vec();
+    let firmware = setup.firmware();
+    let (mut interpreter, _) = setup.machine(&firmware);
+    let (mut machine, _) = setup.machine(&firmware);
+    let mut jit = Jit::new();
+    assert_eq!(interpreter.run_until(30, None), Stop::InstructionLimit);
+    assert_eq!(
+        machine.run_until_with(30, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert_eq!(machine.reg(6), 7 * 7);
+    let flushes = jit.counters().cache_flushes;
+    for cpu in [&mut interpreter, &mut machine] {
+        cpu.memory().flash_ops().erase(0x081E_0000, 0x2_0000);
+        // The step that applies it.
+        assert_eq!(cpu.step(), None);
+    }
+    let a = interpreter.run_until(30, None);
+    let b = machine.run_until_with(30, None, &mut jit);
+    assert!(matches!(a, Stop::Fault(_)), "{a:?}");
+    assert_eq!(a, b);
+    assert_eq!(interpreter.pc(), machine.pc());
+    assert_eq!(interpreter.reg(6), machine.reg(6));
+    assert_eq!(interpreter.cycle_count(), machine.cycle_count());
+    assert_eq!(interpreter.instruction_count(), machine.instruction_count());
+    if cmm2_jit::available() {
+        assert!(
+            jit.counters().cache_flushes > flushes,
+            "{:?}",
+            jit.counters()
+        );
+    }
 }

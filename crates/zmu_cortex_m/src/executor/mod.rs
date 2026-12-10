@@ -319,8 +319,8 @@ impl Processor {
 
     /// Adds `count` cycles to the cycle counter and advances DWT and `SysTick`, exactly as
     /// `account_cycles` does, but with `SysTick` worked out in one step instead of one cycle at
-    /// a time. A JIT that translates code calls it once when control leaves a block of it; in
-    /// this build nothing outside the tests calls it, because the stub translates nothing.
+    /// a time. A JIT that translates code calls it once when control leaves a block of it; the
+    /// `cmm2-jit` strategy does, through the core's block exit.
     pub fn catch_up_counters(&mut self, count: u32) {
         self.cycle_count += u64::from(count);
         if (self.dwt_ctrl & 1) != 0 {

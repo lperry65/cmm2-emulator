@@ -46,38 +46,29 @@
 //! there are the encoding sweep and the lockstep harness; one test runs emitted blocks under a
 //! caller that checks that `r12` to `r15` and the direction flag come back as they went in and
 //! that the bytes around the context are unchanged (`rbx`, `rbp` and `rsp` are not checked; the
-//! emitter names none of them). No strategy runs an emitted block yet, so `TRANSLATES` is false.
+//! emitter names none of them). The strategy (`crate::Jit`) keeps a block's [`pool::Slot`] and
+//! never an address.
 
-/// The one host the translator will target. It has the pool, the writer, the emitter for the
-/// data-processing instructions and the branches and the runner for one block, and no strategy
-/// that chooses blocks and runs them, so nothing in a real run executes translated code and it
-/// stays false.
+/// The one host the translator targets: it has the pool, the writer, the emitter and the runner,
+/// and the strategy that chooses blocks and runs them.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) const TRANSLATES: bool = false;
+pub(crate) const TRANSLATES: bool = true;
 
-/// Translated code will run on Linux x86-64 only, and this is not that host.
+/// Translated code runs on Linux x86-64 only, and this is not that host.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) const TRANSLATES: bool = false;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-// The pool's first user outside its own tests is slice D's emitter and its sweep (plan 13
-// D, plan 9.3); the first shipping user is slice E's strategy. Neither has landed yet, so
-// the production build carries it unused by design. The exemption is `not(test)`: every
-// test build still sees the full dead-code lint over the pool.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pool;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[cfg_attr(not(test), allow(dead_code))]
 mod x86;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[cfg_attr(not(test), allow(dead_code))]
 mod emit;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[cfg_attr(not(test), allow(dead_code))]
-mod native;
+pub(crate) mod native;
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod sweep;

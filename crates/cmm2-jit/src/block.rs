@@ -1,16 +1,16 @@
-//! The block builder (plan section 13.C): it takes the core's plan from `Cpu::plan_block`,
+//! The block builder: it takes the core's plan from `Cpu::plan_block`,
 //! classifies the fetched instructions against the covered list of plan section 5, ends the
 //! block by plan section 4 — at a covered branch (an uncovered branch ends it under the
 //! first-uncovered rule), at the first uncovered instruction, at the 32-instruction cap,
 //! or at a refused fetch ([`BlockEnd::Refused`] implements rule 4) — and sums the native
 //! part's static cycles from the single cost
 //! table below, the table plan section 6 puts in the JIT. It emits nothing and executes
-//! nothing: the description it returns is what slice D's emitter will later translate into.
+//! nothing: the description it returns is what the emitter (`host::emit`) translates.
 //!
 //! The handler-mode condition of plan section 4 rides along as [`BuiltBlock`]'s
 //! `needs_thread_mode`: a block naming BX or BLX register may only run natively with the
 //! machine in thread mode at entry. Mode is runtime state and blocks are cached, so the
-//! builder records the requirement and the entry guard (slice E) checks it at every entry,
+//! builder records the requirement and the strategy's entry guard checks it at every entry,
 //! exactly as plan section 4 demands.
 
 use cmm2_core::{BlockPlan, GuestInstr, InstrOp, InstrShape, PlanStop, PlanWindow};
@@ -25,7 +25,7 @@ pub(crate) enum Coverage {
     Covered,
     /// The interpreter's: it is the last thing in the block, and stepping it is the
     /// per-instruction handback — plan section 5's fallback rule (one instruction at a
-    /// time on the interpreter), delivered as slice 13.E's handback.
+    /// time on the interpreter), delivered by the strategy's handback.
     EndsBlock,
 }
 
@@ -56,7 +56,7 @@ pub(crate) struct Planned {
     pub(crate) coverage: Coverage,
 }
 
-/// A block description ready for slice D's emitter: the instructions, why the block ends,
+/// A block description ready for the emitter: the instructions, why the block ends,
 /// the native part's static cycle sum, and the guard fact of plan section 4's handler-mode
 /// rule. (`PartialEq`, not `Eq`: the carried [`GuestInstr`] wraps the core's decoded enum,
 /// which is `PartialEq` only because its floating-point forms carry floats.)
@@ -92,10 +92,10 @@ fn is_branch(op: InstrOp) -> bool {
     )
 }
 
-/// The covered list of plan section 5, slice 1, as an exhaustive positive match: every
+/// The covered list of plan section 5 as an exhaustive positive match: every
 /// operation the plan names is listed, and anything else — every operation the vocabulary
 /// does not name — is the interpreter's. There is no catch-all on purpose: a variant added
-/// to [`InstrOp`] (slice 2's multiplies and divides, when the sweep admits them) fails to
+/// to [`InstrOp`] (the multiplies and divides, when the sweep admits them) fails to
 /// compile here and in [`op_cycles`] until someone decides its coverage and its cost.
 fn is_covered(shape: &InstrShape) -> bool {
     match shape.op {
@@ -129,7 +129,7 @@ fn is_covered(shape: &InstrShape) -> bool {
         // Naming SP is a builder narrowing of the BX/BLX register forms section 5 names:
         // the cost is coverage, never correctness. Separate from both: every `bx`/`blx`
         // register leg, `bx lr` included, writes EPSR.T through the interworking path
-        // (ARMv7-M BXWritePC) — reproducing that is a slice-D obligation on all register
+        // (ARMv7-M BXWritePC) — reproducing that is the emitter's obligation on all register
         // branches, not a reason to refuse one form here.
         InstrOp::Branch
         | InstrOp::BranchCond
@@ -261,7 +261,7 @@ pub(crate) fn build_with(plan: &BlockPlan, max_block_instructions: usize) -> Opt
     let end = end.unwrap_or(match plan.stop {
         // The walk came to its allowance without the builder finding an end: the builder's
         // own cap when the allowance was that cap's size or larger, otherwise the plan's
-        // smaller allowance. Slice E asks for [`BLOCK_CAP`] exactly.
+        // smaller allowance. The strategy asks for [`BLOCK_CAP`] exactly.
         PlanStop::Cap => BlockEnd::Cap,
         PlanStop::Refused { addr, window } => BlockEnd::Refused { addr, window },
     });

@@ -780,6 +780,14 @@ impl Cpu {
         self.processor.pending_exception_count
     }
 
+    /// EPSR.T, the Thumb state bit. A native block runs only while it is set: on the chip it is
+    /// always set while code runs, but this core goes on running with it clear after a branch to
+    /// an even address, and a translated branch to an odd address would leave it clear where the
+    /// interpreter sets it.
+    pub fn epsr_t(&self) -> bool {
+        self.processor.psr.value >> 24 & 1 == 1
+    }
+
     /// Whether an interrupt line is waiting to be handed to the interrupt controller by the
     /// next `step`. Nothing is pending there once it has been handed on; `pending_exception_count`
     /// then counts what the controller holds.
