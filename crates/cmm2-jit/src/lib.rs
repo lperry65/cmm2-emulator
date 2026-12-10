@@ -4,11 +4,12 @@
 //! M0 built no code generator and mapped no executable memory. This build adds the machinery a
 //! translator emits into: on Linux x86-64, `host` owns one fixed executable-memory pool whose
 //! pages are writable or executable and never both, and `writer` assembles bytes into a buffer
-//! with label references that close to branch displacements. The library still translates
-//! nothing: `available()` is false on every host, and `Stub` still hands every instruction back
-//! to the interpreter. Where the pool exists, the only bytes that run are hand-written x86-64
-//! snippets: the emitter self-tests of `host::selftest` and the small ones the pool tests seal
-//! and execute.
+//! with label references that close to branch displacements. On top of that it emits x86-64 for
+//! the data-processing instructions of the covered list and can run one such block over a
+//! machine. No strategy chooses blocks yet, so the library still translates nothing in a real
+//! run: `available()` is false on every host, and `Stub` still hands every instruction back to
+//! the interpreter. The bytes that run are the emitter's, under its tests and the encoding
+//! sweep, and the hand-written snippets of the self-tests and the pool tests.
 //! The exports written for the JIT are `Processor::set_itstate`,
 //! `Processor::account_cycles`, `Processor::catch_up_counters` and the read-only
 //! `Processor::mask_state`, which the harness compares. This build calls none of the first

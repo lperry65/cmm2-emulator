@@ -18,9 +18,11 @@ M0 builds no code generator. It builds what every later milestone stands on:
   a host module, compiled only for Linux x86-64, that maps executable memory under the
   write-then-execute discipline its module docs state, and every use of `unsafe` in the crate
   lives inside it;
-  the `Stub` still runs no translated code. `cmm2_jit::available()` reports false on every host,
-  because there is no translator to run yet; the Linux x86-64 configuration sits behind its own
-  `cfg` gate and marks where the translator will live, and every other host keeps the interpreter.
+  the `Stub` still runs no translated code. That module now also emits x86-64 for the
+  data-processing instructions and can run one such block over a machine, which the test suite
+  checks against the interpreter instruction by instruction. `cmm2_jit::available()` reports
+  false on every host, because no strategy chooses and runs blocks yet; the Linux x86-64
+  configuration sits behind its own `cfg` gate, and every other host keeps the interpreter.
 - A lockstep harness, `cmm2_core::oracle::Lockstep`, which runs two machines built from the same
   firmware in lockstep, one under the interpreter and one under a JIT strategy. It compares the
   registers, the flags and the IT state, the FP registers and FPSCR, the instruction and cycle

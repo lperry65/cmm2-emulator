@@ -39,13 +39,20 @@
 //! The rules for generated code come from the plan: a block is one function taking a pointer
 //! to the context struct, System V convention, returning nothing; it maps nothing, faults
 //! nothing, executes no `DIV`, and writes nothing outside the struct but the host stack that a
-//! `call`/`ret` pair needs for its return address. Until an emitter exists these rules bind
-//! only the hand-written x86-64 snippets of `selftest` and of the pool tests, which honour
-//! them; from slice D they bind the emitter, and the checks that bite there are the lockstep
-//! harness and the sweep. Nothing translates yet — `TRANSLATES` is false.
+//! `call`/`ret` pair needs for its return address. They bind the hand-written x86-64 snippets
+//! of `selftest` and of the pool tests, and the emitter (`emit`, over the encodings in `x86`),
+//! which writes the data-processing instructions of the covered list into a block that
+//! `native` runs over a context of its own. The checks that bite there are the encoding sweep
+//! and the lockstep harness; one test runs emitted blocks under a caller that checks that
+//! `r12` to `r15` and the direction flag come back as they went in and that the bytes around
+//! the context are unchanged (`rbx`, `rbp` and `rsp` are not checked; the emitter names none
+//! of them). No strategy runs an emitted block
+//! yet, so `TRANSLATES` is false.
 
-/// The one host the translator will target. It has the pool, the writer and the self-tests
-/// now, and still no translator: nothing here emits ARM-to-x86-64 code, so it stays false.
+/// The one host the translator will target. It has the pool, the writer, the emitter for the
+/// data-processing instructions and the runner for one block, and no strategy that chooses
+/// blocks and runs them, so nothing in a real run executes translated code and it stays
+/// false.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const TRANSLATES: bool = false;
 
@@ -60,6 +67,21 @@ pub(crate) const TRANSLATES: bool = false;
 // test build still sees the full dead-code lint over the pool.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pool;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod x86;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod emit;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod native;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod sweep;
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod selftest;

@@ -14,7 +14,8 @@
 //! exactly as plan section 4 demands.
 
 use cmm2_core::{BlockPlan, GuestInstr, InstrOp, InstrShape, PlanStop, PlanWindow};
-/// Plan section 4 rule 3: a native block holds at most this many instructions.
+/// Plan section 4 rule 3: a native block holds at most this many instructions. This is the
+/// default of the cap `build_with` takes as a setting.
 pub(crate) const BLOCK_CAP: usize = 32;
 
 /// What the block does with one classified instruction.
@@ -184,6 +185,13 @@ fn op_cycles(op: InstrOp) -> u32 {
 /// the block's last entry) or the cap — and fall through to why the plan's own walk
 /// stopped. `None` means there is nothing to build: the plan holds no instruction.
 pub(crate) fn build(plan: &BlockPlan) -> Option<BuiltBlock> {
+    build_with(plan, BLOCK_CAP)
+}
+
+/// [`build`] with the block's instruction cap as a setting. A block runs at least one
+/// instruction, so a cap of 0 is read as 1.
+pub(crate) fn build_with(plan: &BlockPlan, max_block_instructions: usize) -> Option<BuiltBlock> {
+    let cap = max_block_instructions.max(1);
     if plan.code.is_empty() {
         return None;
     }
@@ -210,7 +218,7 @@ pub(crate) fn build(plan: &BlockPlan) -> Option<BuiltBlock> {
                 end = Some(BlockEnd::Branch);
                 break;
             }
-            if instructions.len() == BLOCK_CAP {
+            if instructions.len() == cap {
                 end = Some(BlockEnd::Cap);
                 break;
             }
@@ -243,6 +251,54 @@ pub(crate) fn build(plan: &BlockPlan) -> Option<BuiltBlock> {
 mod tests {
     use super::*;
     use cmm2_core::{B5, Cpu, FLASH_BASE, Firmware, Irqs, MemoryMap};
+
+    #[test]
+    fn the_block_cap_is_a_setting_that_defaults_to_32() {
+        // 40 plain movs, planned in full so the cap is the builder's, not the plan's.
+        let items: Vec<u32> = (0..40).map(|_| 0x2001).collect();
+        let mut cpu = cpu(&code(&items));
+        let plan = cpu.plan_block(40);
+        assert_eq!(BLOCK_CAP, 32, "the default is the plan's 32");
+        let default = build(&plan).expect("movs build");
+        assert_eq!(default.instructions.len(), 32);
+        assert_eq!(default, build_with(&plan, 32).expect("movs build"));
+        for cap in [1usize, 2, 5, 31, 33, 40] {
+            let block = build_with(&plan, cap).expect("movs build");
+            assert_eq!(block.instructions.len(), cap, "a cap of {cap}");
+            assert_eq!(block.end, BlockEnd::Cap, "a cap of {cap}");
+            assert_eq!(block.static_cycles, cap as u32, "a cap of {cap}");
+            assert_eq!(
+                block.instructions[cap - 1].address,
+                CODE + 2 * (cap as u32 - 1),
+                "the last instruction of a cap of {cap}"
+            );
+        }
+        // A block runs at least one instruction, so a cap of nothing is a cap of one.
+        let zero = build_with(&plan, 0).expect("movs build");
+        assert_eq!(zero.instructions.len(), 1);
+        assert_eq!(zero.end, BlockEnd::Cap);
+    }
+
+    #[test]
+    fn a_smaller_cap_still_ends_at_a_branch_or_a_fallback_that_comes_first() {
+        // [mov, mov, branch, mov] with a cap of 2: the branch is never reached, so the
+        // block ends at the cap and the branch is not in it.
+        let (_cpu, built) = {
+            let mut cpu = cpu(&code(&[0x2001, 0x2001, 0xE7FE, 0x2001]));
+            let plan = cpu.plan_block(32);
+            let built = build_with(&plan, 2);
+            (cpu, built)
+        };
+        let block = built.expect("builds");
+        assert_eq!(block.instructions.len(), 2);
+        assert_eq!(block.end, BlockEnd::Cap);
+        // With room for the branch, the branch ends the block as before.
+        let mut cpu = cpu(&code(&[0x2001, 0x2001, 0xE7FE, 0x2001]));
+        let plan = cpu.plan_block(32);
+        let block = build_with(&plan, 3).expect("builds");
+        assert_eq!(block.instructions.len(), 3);
+        assert_eq!(block.end, BlockEnd::Branch);
+    }
 
     const CODE: u32 = FLASH_BASE + 0x100;
     const SP: u32 = 0x2000_1000;

@@ -29,6 +29,9 @@ use crate::peripheral::ResetCause;
 use crate::profile::{CLOCK_SIZE, Profile, Region, VERSION_1_SIZE, WITH_DS3231_SIZE, regions_size};
 use crate::settings::{self, Settings};
 
+mod operands;
+pub use operands::{CarryOut, DataOp, DataOperands, ImmShift, Operand, ShiftKind};
+
 /// Cortex-M7 r1p1.
 const CPUID: u32 = 0x411F_C271;
 
@@ -1205,5 +1208,7 @@ impl Cpu {
     }
 }
 
+#[cfg(test)]
+mod operands_tests;
 #[cfg(test)]
 mod tests;
