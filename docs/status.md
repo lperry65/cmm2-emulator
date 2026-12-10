@@ -253,6 +253,6 @@ profile, so the cost to chase is the memory path, issue 65.
 ## Target
 
 - Colour Maximite 2 Generation 2: STM32H743 (Cortex-M7, 480 MHz), 32 MB SDRAM, LTDC video.
-- Official MMBasic firmware: my target is 7.00.00b5 (`MM.VER` 7.000005) and 7.00.00RC6. I am
-  moving to RC6, and b5 stays the target until then. b5 and RC6 have settings layouts.
+- Official MMBasic firmware: my target is 7.00.00RC6 (`MM.VER` 7.000056), the firmware my board
+  runs now. 7.00.00b5 (`MM.VER` 7.000005) is still supported. b5 and RC6 have settings layouts.
 - CMM2 only. PicoMite emulation is out of scope for now.
