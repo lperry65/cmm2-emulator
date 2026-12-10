@@ -17,8 +17,11 @@
 //! every form of the covered list; `blocks` runs blocks of several instructions chosen from
 //! the rows, whose flags and registers flow from one instruction to the next, and the lockstep
 //! harness with native blocks as its strategy, which sees every xPSR bit and not only the
-//! flags; `controls` shows the comparison does see a difference, that emitted code touches
-//! only its context, and that what the emitter and the runner must refuse is refused.
+//! flags; `branches` does for the branch forms what this file does for the data-processing
+//! ones, with the outcome of each branch, the bail of a `BX` or `BLX` to an even address, the
+//! handler mode and the Thumb bit; `controls` shows the comparison does see a difference, that
+//! emitted code touches only its context, and that what the emitter and the runner must refuse
+//! is refused.
 
 use super::emit::EmitError;
 use super::native::{NativeError, compile, run_native_block};
@@ -31,7 +34,9 @@ use cmm2_core::{
 };
 use std::collections::BTreeSet;
 
+mod branch_rows;
 mod rows;
+use branch_rows::BRANCH_ROWS;
 use rows::ROWS;
 
 const CODE: u32 = FLASH_BASE + 0x100;
@@ -42,6 +47,12 @@ const SLOT: u32 = 8;
 const CHAIN_SLOT: u32 = 0x80;
 const CHAINS: usize = 240;
 const CHAIN_START: u32 = CODE + SLOT * ROWS.len() as u32;
+/// The branch rows follow the chains, one slot each, and then come the chains that end in a
+/// branch, one for each branch row, and `svc #0` and its handler.
+const BRANCH_START: u32 = CHAIN_START + CHAIN_SLOT * CHAINS as u32;
+const BRANCH_CHAIN_START: u32 = BRANCH_START + SLOT * BRANCH_ROWS.len() as u32;
+const SVC_AT: u32 = BRANCH_CHAIN_START + CHAIN_SLOT * BRANCH_ROWS.len() as u32;
+const HANDLER: u32 = SVC_AT + SLOT;
 
 fn halfwords(row: u32) -> Vec<u16> {
     if row > 0xFFFF {
@@ -76,12 +87,31 @@ fn chains() -> Vec<Vec<u32>> {
         .collect()
 }
 
-/// A vector table, every row in its slot, then every chain in its slot. Each slot is
+/// The chains that end in a branch: for each branch row, a run of the data rows and then
+/// the branch.
+fn branch_chains() -> Vec<Vec<u32>> {
+    let mut rng = Lcg(0xB4A7_C4A1);
+    BRANCH_ROWS
+        .iter()
+        .map(|branch| {
+            let length = 1 + (rng.next() % 8) as usize;
+            let mut chain: Vec<u32> = (0..length)
+                .map(|_| ROWS[rng.next() as usize % ROWS.len()])
+                .collect();
+            chain.push(*branch);
+            chain
+        })
+        .collect()
+}
+
+/// A vector table (the SVC vector at the handler), every row in its slot, then every chain in
+/// its slot, then the branch rows and their chains, `svc #0` and the handler. Each slot is
 /// padded with `b .`.
 fn image() -> Firmware {
     let mut words = vec![0u32; 64];
     words[0] = SP;
     words[1] = CODE | 1;
+    words[11] = HANDLER | 1;
     let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut place = |code: Vec<u16>, slot: u32| {
         let mut slot_bytes: Vec<u8> = code.iter().flat_map(|h| h.to_le_bytes()).collect();
@@ -98,6 +128,14 @@ fn image() -> Firmware {
     for chain in chains() {
         place(chain.into_iter().flat_map(halfwords).collect(), CHAIN_SLOT);
     }
+    for row in BRANCH_ROWS {
+        place(halfwords(row), SLOT);
+    }
+    for chain in branch_chains() {
+        place(chain.into_iter().flat_map(halfwords).collect(), CHAIN_SLOT);
+    }
+    place(vec![0xDF00], SLOT); // svc #0
+    place(vec![], SLOT); // the handler: b .
     Firmware::from_bytes(bytes).unwrap()
 }
 
@@ -444,6 +482,8 @@ fn every_covered_encoding_runs_natively_as_the_interpreter_runs_it() {
 }
 
 mod blocks;
+mod branch_modes;
+mod branches;
 mod controls;
 mod forms;
 mod sixteen;

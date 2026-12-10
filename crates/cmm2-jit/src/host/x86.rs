@@ -137,6 +137,13 @@ pub(crate) fn store_u8(w: &mut Writer<'_>, offset: u8, reg: Reg) -> Emit {
     memory(w, reg, offset)
 }
 
+/// `mov dword [rdi + offset], imm32`
+pub(crate) fn store_imm(w: &mut Writer<'_>, offset: u8, imm: u32) -> Emit {
+    w.emit(&[0xC7])?;
+    memory(w, 0, offset)?;
+    w.emit(&imm.to_le_bytes())
+}
+
 /// `mov dst, src`
 pub(crate) fn mov_rr(w: &mut Writer<'_>, dst: Reg, src: Reg) -> Emit {
     alu_rr_opcode(w, 0x89, dst, src)
@@ -283,6 +290,21 @@ mod tests {
                 store(w, 0x3c, R8)
             }),
             (&[0x89, 0x07], "movl %eax, (%rdi)", |w| store(w, 0, EAX)),
+            (
+                &[0xc7, 0x47, 0x3c, 0x78, 0x56, 0x34, 0x12],
+                "movl $0x12345678, 0x3c(%rdi)",
+                |w| store_imm(w, 0x3c, 0x1234_5678),
+            ),
+            (
+                &[0xc7, 0x47, 0x50, 0x01, 0x00, 0x00, 0x00],
+                "movl $1, 0x50(%rdi)",
+                |w| store_imm(w, 0x50, 1),
+            ),
+            (
+                &[0xc7, 0x07, 0xff, 0xff, 0xff, 0xff],
+                "movl $0xffffffff, (%rdi)",
+                |w| store_imm(w, 0, 0xFFFF_FFFF),
+            ),
             (
                 &[0x44, 0x0f, 0xb6, 0x47, 0x48],
                 "movzbl 0x48(%rdi), %r8d",

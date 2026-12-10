@@ -19,8 +19,12 @@ M0 builds no code generator. It builds what every later milestone stands on:
   write-then-execute discipline its module docs state, and every use of `unsafe` in the crate
   lives inside it;
   the `Stub` still runs no translated code. That module now also emits x86-64 for the
-  data-processing instructions and can run one such block over a machine, which the test suite
-  checks against the interpreter instruction by instruction. `cmm2_jit::available()` reports
+  data-processing instructions and for the branch that ends a block, and can run one such block
+  over a machine, which the test suite checks against the interpreter instruction by
+  instruction. A `BX` or `BLX` to an address with bit 0 clear is left to the interpreter, which
+  sets EPSR.T from that bit. A translated `BX` or `BLX` to an odd address does not write T at
+  all, which is correct only while T is 1 at block entry; the entry check of the strategy will
+  have to require that. `cmm2_jit::available()` reports
   false on every host, because no strategy chooses and runs blocks yet; the Linux x86-64
   configuration sits behind its own `cfg` gate, and every other host keeps the interpreter.
 - A lockstep harness, `cmm2_core::oracle::Lockstep`, which runs two machines built from the same

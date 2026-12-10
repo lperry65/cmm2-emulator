@@ -146,7 +146,7 @@ pub struct DataOperands {
     pub size: u8,
 }
 
-fn index(reg: Reg) -> u8 {
+pub(super) fn index(reg: Reg) -> u8 {
     reg as u32 as u8
 }
 

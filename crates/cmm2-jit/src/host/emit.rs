@@ -1,4 +1,5 @@
-//! The emitter: x86-64 for the data-processing forms of the covered list (plan section 5).
+//! The emitter: x86-64 for the data-processing forms of the covered list (plan section 5), and
+//! for the branch a block ends with (`branch`).
 //!
 //! Every instruction is emitted from the core's descriptor of its operands and works on the
 //! context struct in memory, flags included: the ARM flags live in four words, and each
@@ -25,12 +26,18 @@ pub(super) const FLAG_N: u8 = 64;
 pub(super) const FLAG_Z: u8 = 68;
 pub(super) const FLAG_C: u8 = 72;
 pub(super) const FLAG_V: u8 = 76;
+/// How the block ended, and how many instructions a bail had finished.
+pub(super) const EXIT: u8 = 80;
+pub(super) const DONE: u8 = 84;
+/// Where LR and PC sit among the registers.
+pub(super) const LR: u8 = 56;
+pub(super) const PC: u8 = 60;
 
 /// Why a block could not be emitted.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EmitError {
-    /// The instruction at this index is not a native data-processing form: it is a branch, or
-    /// the interpreter's.
+    /// The instruction at this index is not native here: it is the interpreter's, or a branch
+    /// that is not the last of its block.
     NotNative { index: usize },
     /// The instruction at this index names SP or PC, which the context's registers do not
     /// stand for.
@@ -47,14 +54,21 @@ impl From<WriterError> for EmitError {
 
 type Emit = Result<(), EmitError>;
 
-/// Emit `block`'s instructions in order, then `ret`.
+/// Emit `block`'s instructions in order, then `ret`. A branch is the last instruction of a
+/// block and ends it with its own `ret`s.
 pub(crate) fn emit_block(w: &mut Writer<'_>, block: &BuiltBlock) -> Emit {
+    let last = block.instructions.len().saturating_sub(1);
     for (index, planned) in block.instructions.iter().enumerate() {
-        let described = match planned.instr.operands() {
-            Some(d) if planned.coverage == Coverage::Covered => d,
-            _ => return Err(EmitError::NotNative { index }),
-        };
-        emit_instruction(w, &described, index)?;
+        if planned.coverage != Coverage::Covered {
+            return Err(EmitError::NotNative { index });
+        }
+        if let Some(described) = planned.instr.operands() {
+            emit_instruction(w, &described, index)?;
+        } else if let (Some(branch), true) = (planned.instr.branch_operands(), index == last) {
+            return branch::emit_branch(w, &branch, planned.address, index);
+        } else {
+            return Err(EmitError::NotNative { index });
+        }
     }
     x86::ret(w)?;
     Ok(())
@@ -232,6 +246,7 @@ fn second_operand(
     }
 }
 
+mod branch;
 mod shift;
 use shift::{immediate_shift, register_shift};
 

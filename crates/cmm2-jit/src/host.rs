@@ -41,18 +41,17 @@
 //! nothing, executes no `DIV`, and writes nothing outside the struct but the host stack that a
 //! `call`/`ret` pair needs for its return address. They bind the hand-written x86-64 snippets
 //! of `selftest` and of the pool tests, and the emitter (`emit`, over the encodings in `x86`),
-//! which writes the data-processing instructions of the covered list into a block that
-//! `native` runs over a context of its own. The checks that bite there are the encoding sweep
-//! and the lockstep harness; one test runs emitted blocks under a caller that checks that
-//! `r12` to `r15` and the direction flag come back as they went in and that the bytes around
-//! the context are unchanged (`rbx`, `rbp` and `rsp` are not checked; the emitter names none
-//! of them). No strategy runs an emitted block
-//! yet, so `TRANSLATES` is false.
+//! which writes the data-processing instructions of the covered list, and the branch that ends
+//! a block, into a block that `native` runs over a context of its own. The checks that bite
+//! there are the encoding sweep and the lockstep harness; one test runs emitted blocks under a
+//! caller that checks that `r12` to `r15` and the direction flag come back as they went in and
+//! that the bytes around the context are unchanged (`rbx`, `rbp` and `rsp` are not checked; the
+//! emitter names none of them). No strategy runs an emitted block yet, so `TRANSLATES` is false.
 
 /// The one host the translator will target. It has the pool, the writer, the emitter for the
-/// data-processing instructions and the runner for one block, and no strategy that chooses
-/// blocks and runs them, so nothing in a real run executes translated code and it stays
-/// false.
+/// data-processing instructions and the branches and the runner for one block, and no strategy
+/// that chooses blocks and runs them, so nothing in a real run executes translated code and it
+/// stays false.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const TRANSLATES: bool = false;
 

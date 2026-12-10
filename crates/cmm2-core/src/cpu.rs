@@ -29,6 +29,8 @@ use crate::peripheral::ResetCause;
 use crate::profile::{CLOCK_SIZE, Profile, Region, VERSION_1_SIZE, WITH_DS3231_SIZE, regions_size};
 use crate::settings::{self, Settings};
 
+mod branches;
+pub use branches::{BranchCondition, BranchKind, BranchOperands};
 mod operands;
 pub use operands::{CarryOut, DataOp, DataOperands, ImmShift, Operand, ShiftKind};
 
@@ -1208,6 +1210,8 @@ impl Cpu {
     }
 }
 
+#[cfg(test)]
+mod branches_tests;
 #[cfg(test)]
 mod operands_tests;
 #[cfg(test)]

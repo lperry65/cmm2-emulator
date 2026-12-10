@@ -15,10 +15,10 @@ use std::collections::BTreeSet;
 use zmu_cortex_m::core::instruction::{Imm32Carry, Instruction, RegImmCarryParams, SetFlags};
 use zmu_cortex_m::core::register::Reg;
 
-const RAM: u32 = 0x2400_0000;
+pub(super) const RAM: u32 = 0x2400_0000;
 const SP: u32 = 0x2000_8000;
 
-fn machine() -> Cpu {
+pub(super) fn machine() -> Cpu {
     let mut words = vec![0u32; 64];
     words[0] = SP;
     words[1] = (crate::FLASH_BASE + 0x100) | 1;
@@ -30,12 +30,12 @@ fn machine() -> Cpu {
 
 /// The machine's state as the descriptor's reference sees it: r0-r12, sp, lr, pc, then N Z C V.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct State {
-    regs: [u32; 16],
-    flags: [bool; 4],
+pub(super) struct State {
+    pub(super) regs: [u32; 16],
+    pub(super) flags: [bool; 4],
 }
 
-fn state_of(cpu: &mut Cpu) -> State {
+pub(super) fn state_of(cpu: &mut Cpu) -> State {
     let context = cpu.block_enter();
     let mut regs = [0; 16];
     regs[..13].copy_from_slice(&context.r);
@@ -48,7 +48,7 @@ fn state_of(cpu: &mut Cpu) -> State {
     }
 }
 
-fn set_state(cpu: &mut Cpu, state: &State) {
+pub(super) fn set_state(cpu: &mut Cpu, state: &State) {
     let mut context = cpu.block_enter();
     context.r.copy_from_slice(&state.regs[..13]);
     context.sp = state.regs[13];
@@ -186,10 +186,10 @@ const EDGES: [u32; 14] = [
     0x1234_5678,
 ];
 
-struct Lcg(u64);
+pub(super) struct Lcg(pub(super) u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -197,7 +197,7 @@ impl Lcg {
         self.0 >> 33
     }
 
-    fn value(&mut self) -> u32 {
+    pub(super) fn value(&mut self) -> u32 {
         if self.next().is_multiple_of(3) {
             (self.next() as u32) ^ ((self.next() as u32) << 17)
         } else {
@@ -206,7 +206,7 @@ impl Lcg {
     }
 }
 
-fn random_state(rng: &mut Lcg, flags: usize, pc: u32) -> State {
+pub(super) fn random_state(rng: &mut Lcg, flags: usize, pc: u32) -> State {
     let mut regs = [0; 16];
     for r in regs.iter_mut() {
         *r = rng.value();

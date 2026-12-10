@@ -66,6 +66,8 @@ fn context(value: u32, carry: bool, other: bool) -> NativeContext {
         z: u32::from(!other),
         c: u32::from(carry),
         v: u32::from(other),
+        exit: 0,
+        done: 0,
     }
 }
 

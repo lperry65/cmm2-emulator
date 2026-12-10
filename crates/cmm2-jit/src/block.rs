@@ -180,6 +180,32 @@ fn op_cycles(op: InstrOp) -> u32 {
     }
 }
 
+/// What a branch terminator costs for the outcome that happened, from what the interpreter
+/// bills: a taken branch costs what [`op_cycles`] says, and the outcomes a form can have
+/// outside an IT block are these. `B`, `BL`, `BX` and `BLX` always branch there. `B<cond>`
+/// that does not branch costs 1 and the next instruction follows it. `CBZ` and `CBNZ` cost 1
+/// either way. An outcome a form cannot have is charged the taken cost.
+pub(crate) fn terminator_cycles(op: InstrOp, taken: bool) -> u32 {
+    match (op, taken) {
+        (InstrOp::BranchCond, false) => 1,
+        _ => op_cycles(op),
+    }
+}
+
+impl BuiltBlock {
+    /// The cycles of the first `count` instructions, which is what a block that leaves in
+    /// front of its `count`th has used. An instruction the interpreter owns charges nothing
+    /// here, and a branch terminator is charged its taken cost.
+    pub(crate) fn cycles_before(&self, count: usize) -> u32 {
+        self.instructions
+            .iter()
+            .take(count)
+            .filter(|p| p.coverage == Coverage::Covered)
+            .map(|p| op_cycles(p.instr.shape().op))
+            .sum()
+    }
+}
+
 /// Build the block description from the core's plan: classify in fetch order and stop at
 /// the first end plan section 4 finds — a covered branch, an uncovered instruction (kept as
 /// the block's last entry) or the cap — and fall through to why the plan's own walk
@@ -710,6 +736,96 @@ mod tests {
         assert!(cpu.step().is_none(), "cbz executes without fault");
         assert_eq!(cpu.pc(), CODE + 4, "the declined leg fell through");
         assert_eq!(cpu.cycle_count(), u64::from(block.static_cycles));
+    }
+
+    /// Set the flags of a machine that has not run yet, and one register.
+    fn set_flags_and_r0(cpu: &mut Cpu, flags: u8, r0: u32) {
+        let mut context = cpu.block_enter();
+        context.n = flags & 8 != 0;
+        context.z = flags & 4 != 0;
+        context.c = flags & 2 != 0;
+        context.v = flags & 1 != 0;
+        context.r[0] = r0;
+        cpu.block_exit(context, 0, 0);
+    }
+
+    #[test]
+    fn a_terminator_costs_what_the_interpreter_bills_for_the_outcome_that_happened() {
+        // (encoding, flags NZCV, r0, taken, what the form is). Every branch form, every
+        // outcome it can have outside an IT block: the table is read against the
+        // interpreter's own charge for one step of the branch.
+        let cases: [(u32, u8, u32, bool, &str); 16] = [
+            (0xE002, 0b0000, 0, true, "b.n"),
+            (0xE002, 0b1111, 7, true, "b.n with every flag set"),
+            (0xF000_B800, 0b0101, 0, true, "b.w"),
+            (0xD000, 0b0100, 0, true, "beq.n, Z set"),
+            (0xD000, 0b0000, 0, false, "beq.n, Z clear"),
+            (0xD100, 0b0100, 0, false, "bne.n, Z set"),
+            (0xD100, 0b0000, 0, true, "bne.n, Z clear"),
+            (0xF000_8000, 0b0100, 0, true, "beq.w, Z set"),
+            (0xF000_8000, 0b0000, 0, false, "beq.w, Z clear"),
+            (0xF000_F800, 0b0000, 0, true, "bl"),
+            (0x4770, 0b0000, 0, true, "bx lr"),
+            (0x4780, 0b1010, 0x0800_1001, true, "blx r0"),
+            (0xB100, 0b0000, 0, true, "cbz r0, r0 zero"),
+            (0xB100, 0b0000, 5, false, "cbz r0, r0 not zero"),
+            (0xB900, 0b0000, 0, false, "cbnz r0, r0 zero"),
+            (0xB900, 0b0000, 5, true, "cbnz r0, r0 not zero"),
+        ];
+        for (item, flags, r0, taken, name) in cases {
+            let (mut cpu, built) = build_of(&[item], 1);
+            let block = built.expect("one branch builds a block");
+            let op = block.instructions[0].instr.shape().op;
+            set_flags_and_r0(&mut cpu, flags, r0);
+            let before = cpu.cycle_count();
+            let fall_through = cpu.pc() + if item > 0xFFFF { 4 } else { 2 };
+            assert!(cpu.step().is_none(), "{name}");
+            let billed = (cpu.cycle_count() - before) as u32;
+            assert_eq!(billed, terminator_cycles(op, taken), "{name}: the bill");
+            let went = cpu.pc() != fall_through;
+            // The 32-bit forms here have offset 0, which lands on the next instruction.
+            let cbz = matches!(op, InstrOp::CompareZero | InstrOp::CompareNonZero);
+            if item <= 0xFFFF && !cbz {
+                assert_eq!(went, taken, "{name}: taken as the case says");
+            }
+        }
+        // The taken cost is the one the block's sum charges.
+        for op in [
+            InstrOp::Branch,
+            InstrOp::BranchCond,
+            InstrOp::BranchLink,
+            InstrOp::BranchExchange,
+            InstrOp::BranchLinkRegister,
+            InstrOp::CompareZero,
+            InstrOp::CompareNonZero,
+        ] {
+            assert_eq!(terminator_cycles(op, true), op_cycles(op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn every_prefix_of_a_block_has_a_cycle_sum() {
+        let (_cpu, built) = build_of(&[0x2001, 0x2102, 0x1808, 0x2803, 0xD002], 32);
+        let block = built.expect("four data forms and a beq build");
+        assert_eq!(block.static_cycles, 7);
+        for count in 0..=4 {
+            assert_eq!(block.cycles_before(count), count as u32, "{count}");
+        }
+        assert_eq!(
+            block.cycles_before(5),
+            7,
+            "the whole block, the terminator at its taken cost"
+        );
+        // A bl is 4 cycles, so the body of a block ending in one is the rest.
+        let (_cpu, built) = build_of(&[0x2001, 0xF000_F800], 32);
+        let block = built.expect("movs and bl build");
+        assert_eq!(block.cycles_before(1), 1);
+        assert_eq!(block.cycles_before(2), 5);
+        // A fallback instruction at the end charges nothing and is not part of any prefix sum.
+        let (_cpu, built) = build_of(&[0x2001, 0x4801], 32);
+        let block = built.expect("movs and ldr build");
+        assert_eq!(block.cycles_before(1), 1);
+        assert_eq!(block.cycles_before(2), 1);
     }
 
     #[test]
