@@ -6,12 +6,13 @@
 //!     cargo test -p cmm2-jit --release --test firmware -- --ignored --nocapture`
 //!
 //! There are three kinds of run: the 50-million-instruction run with a whole-RAM comparison every
-//! 100,000 instructions, the short full-strength run that compares the whole of RAM at every
-//! block, and the pair that shows where the throttle reports a planted RAM byte and where the
-//! strict setting does. Each kind runs under the stub, which steps every instruction and is the
-//! baseline the other counts are measured against, and under the translating strategy. The tests
-//! for the stub have `stub_jit` or `under_the_stub` in the name, and the tests for the
-//! translating strategy have `under_the_jit`; no name has both.
+//! 100,000 blocks (100,000 instructions under the stub, which runs at block 1, and 3.2 million
+//! under the translating strategy, which runs at block 32), the short full-strength run that
+//! compares the whole of RAM at every block, and the pair that shows where the throttle reports
+//! a planted RAM byte and where the strict setting does. Each kind runs under the stub, which
+//! steps every instruction and is the baseline the other counts are measured against, and under
+//! the translating strategy. The tests for the stub have `stub_jit` or `under_the_stub` in the
+//! name, and the tests for the translating strategy have `under_the_jit`; no name has both.
 //!
 //! Every run of the JIT prints one line of what it did: how much of the run was native, how the
 //! rest was handed to the interpreter, and how its host time divides.
@@ -349,8 +350,9 @@ fn real_firmware_b5_under_the_jit_agrees_at_every_block_of_32_with_ram_compared_
 #[test]
 #[ignore = "needs the real firmware: CMM2_FIRMWARE=<path> cargo test --release -- --ignored"]
 fn real_firmware_b5_under_the_jit_agrees_at_every_instruction_with_ram_compared_every_time() {
-    // At block 1 a native block is one instruction long, so the blocks that run natively are
-    // the one-instruction ones and every other block is a step over the budget.
+    // At block 1 the budget is one instruction, so only a translated block of one instruction
+    // runs natively. Every other instruction is a step: either one the translator does not cover
+    // yet, or the start of a translated block that is longer than the budget.
     run_real(
         "b5 under the JIT, block 1, whole of RAM every block",
         &firmware(),
