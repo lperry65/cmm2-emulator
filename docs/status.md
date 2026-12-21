@@ -194,8 +194,16 @@ with nothing built now that rules out Windows x86-64 or an ARM host later. On fl
 answer goes against the study's recommendation: exact-but-slow is not good enough to ship, so
 native SSE2 floating point with Arm's exact results is part of milestone 4. I have built M0, the
 seam and the comparison harness: the interpreter and a JIT strategy run the same firmware in
-lockstep and are compared, and `cmm2-jit`'s strategy translates the covered integer instructions
-and branches and runs them under that harness; the emulator itself still runs the interpreter.
+lockstep and are compared. I have built M1 too: `cmm2-jit`'s `Jit` strategy translates the
+data-processing instructions and the branches, checks at every block entry that nothing timed or
+interrupt-driven can fire inside the block, keeps a cache of blocks that it drops when memory
+changes, and hands every other instruction back to the interpreter. The first 50 million boot
+instructions of 7.00.00b5 and of 7.00.00RC6 run under it with no difference from the
+interpreter, and about 63 and 65% of them run natively. M1 makes no claim about speed, and the
+emulator itself still runs the interpreter. Loads and stores, memory and device access, time and
+interrupts, and floating point are for milestones 2 to 4. A later step of this milestone adds the
+multiplies and divides once their cost is shown to be fixed. [jit.md](jit.md) has the
+measurements.
 
 ## Windows
 

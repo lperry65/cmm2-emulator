@@ -506,20 +506,20 @@ impl Pair {
     }
 
     fn with(setup: &Setup, block: u64, jit: Jit) -> Pair {
+        let config = Config {
+            block,
+            ram_every: 16,
+        };
+        Pair::configured(setup, config, jit)
+    }
+
+    fn configured(setup: &Setup, config: Config, jit: Jit) -> Pair {
         let firmware = setup.firmware();
         let (interpreter, interpreter_ticked) = setup.machine(&firmware);
         let (machine, jit_ticked) = setup.machine(&firmware);
         let jit = Rc::new(RefCell::new(jit));
         Pair {
-            lockstep: Lockstep::new(
-                interpreter,
-                machine,
-                Shared(jit.clone()),
-                Config {
-                    block,
-                    ram_every: 16,
-                },
-            ),
+            lockstep: Lockstep::new(interpreter, machine, Shared(jit.clone()), config),
             jit,
             interpreter_ticked,
             jit_ticked,
@@ -1077,4 +1077,118 @@ fn flash_changed_by_an_operation_the_core_applies_is_not_run_from_a_cached_block
             jit.counters()
         );
     }
+}
+
+/// What `r4` holds after `instructions` instructions of the store loop: three set the loop up
+/// (`movw`, `movt`, `movs`), and each turn is eleven instructions whose first one adds to `r4`,
+/// so a turn that has begun counts.
+fn store_loop_turns(instructions: u64) -> u64 {
+    instructions.saturating_sub(3).div_ceil(11)
+}
+
+/// Runs the store loop, which writes to AXI SRAM three times a turn, so that every turn moves
+/// the generation three times and builds its blocks again each time. Returns the counters.
+fn run_store_loop(instructions: u64, config: Config) -> (cmm2_core::oracle::Report, Counters) {
+    let mut pair = Pair::configured(&Setup::flash(&programs::STORE_LOOP), config, Jit::new());
+    let report = pair.run(instructions);
+    let turns = store_loop_turns(instructions);
+    assert_eq!(u64::from(pair.reg(4)), turns);
+    assert_eq!(pair.reg(5), AXI);
+    let counters = pair.counters();
+    if cmm2_jit::available() {
+        // Three stores a turn, each stepped by the interpreter and each moving the generation.
+        assert!(counters.steps_uncovered + 3 >= 3 * turns, "{counters:?}");
+        assert!(counters.cache_flushes + 4 >= 3 * turns, "{counters:?}");
+        // Four blocks a turn, built again after every flush.
+        assert!(counters.translations + 8 >= 4 * turns, "{counters:?}");
+        assert_eq!(counters.guard.total(), 0, "{counters:?}");
+    }
+    (report, counters)
+}
+
+#[test]
+fn the_turn_count_of_the_store_loop_is_what_the_interpreter_reads_from_the_counter() {
+    let turns = |pair: &Pair, instructions: u64, block: u64| {
+        assert_eq!(
+            u64::from(pair.reg(4)),
+            store_loop_turns(instructions),
+            "{instructions} instructions at block {block}"
+        );
+    };
+    // Every count from 0 to 80, one instruction at a time on one pair.
+    let mut pair = Pair::new(&Setup::flash(&programs::STORE_LOOP), 1);
+    turns(&pair, 0, 1);
+    for instructions in 1..=80 {
+        pair.run(1);
+        turns(&pair, instructions, 1);
+    }
+    // The counts either side of each turn's start, run whole at larger blocks.
+    for block in [3, 32] {
+        for instructions in [0, 1, 3, 4, 5, 14, 15, 16, 25, 26, 80] {
+            let mut pair = Pair::new(&Setup::flash(&programs::STORE_LOOP), block);
+            pair.run(instructions);
+            turns(&pair, instructions, block);
+        }
+    }
+}
+
+#[test]
+fn a_loop_that_stores_in_every_turn_builds_its_blocks_again_each_time_and_agrees() {
+    let (report, counters) = run_store_loop(
+        20_000,
+        Config {
+            block: 32,
+            ram_every: 64,
+        },
+    );
+    assert_eq!(report.instructions, 20_000);
+    if cmm2_jit::available() {
+        // The twenty thousand instructions are 1,818 turns, so the loop builds at least 7,272
+        // blocks (four a turn; a run measured 7,667). Every build takes at least one fresh 4 KiB
+        // page of a pool of 1,024 pages, so the pool rotates.
+        assert!(counters.pool_rotations > 0, "{counters:?}");
+    }
+}
+
+// A measurement, not a check: the same loop for twenty million instructions, which is where a
+// pool that takes whole pages for every build shows what it costs. It runs for about 45 to 47 s
+// in a release build and needs no firmware.
+#[test]
+#[ignore = "a measurement: cargo test -p cmm2-jit --release --test lockstep -- --ignored"]
+fn a_loop_that_stores_in_every_turn_for_twenty_million_instructions_costs_this_much_pool_time() {
+    let instructions = 20_000_000;
+    let started = std::time::Instant::now();
+    let (report, counters) = run_store_loop(
+        instructions,
+        Config {
+            block: 32,
+            ram_every: 100_000,
+        },
+    );
+    let host_time = started.elapsed();
+    let per = |time: std::time::Duration| time.as_secs_f64() * 1e6 / counters.translations as f64;
+    println!(
+        "store loop: {} instructions in {} blocks, {} cycles, {:.1} s of host time; native {} \
+         instructions ({:.1}%) in {} native blocks; {} translations, {} cache flushes, {} pool \
+         rotations; steps {} (uncovered {}, guard {}); pool time {:.3} s ({:.2}% of host time, \
+         {:.2} us a translation), emit time {:.3} s ({:.2} us a translation)",
+        report.instructions,
+        report.blocks,
+        report.cycles,
+        host_time.as_secs_f64(),
+        counters.native_instructions,
+        100.0 * counters.native_instructions as f64 / report.instructions as f64,
+        counters.native_blocks,
+        counters.translations,
+        counters.cache_flushes,
+        counters.pool_rotations,
+        counters.steps(),
+        counters.steps_uncovered,
+        counters.guard.total(),
+        counters.pool_time.as_secs_f64(),
+        100.0 * counters.pool_time.as_secs_f64() / host_time.as_secs_f64(),
+        per(counters.pool_time),
+        counters.emit_time.as_secs_f64(),
+        per(counters.emit_time),
+    );
 }

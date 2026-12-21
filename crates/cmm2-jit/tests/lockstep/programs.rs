@@ -492,3 +492,25 @@ pub const FLASH_LOOP: [u16; 6] = [
     0x0001, // 0x08000108 .word 0x081e0001
     0x081e, // 0x0800010a (second half)
 ];
+
+/// A loop that never ends and stores three times in every turn to AXI SRAM, between runs of
+/// ALU instructions: every store is the interpreter's and moves the generation, so every turn
+/// builds its four blocks again. Assembled for ARMv7-M Thumb at 0x08000100.
+pub const STORE_LOOP: [u16; 16] = [
+    0xf240, // movw r5, #0 (0x08000100)
+    0x0500, // (second half) (0x08000102)
+    0xf2c2, // movt r5, #9216 (0x08000104)
+    0x4500, // (second half) (0x08000106)
+    0x2400, // movs r4, #0 (0x08000108)
+    0x3401, // adds r4, #1 (0x0800010a)
+    0x602c, // str r4, [r5, #0] (0x0800010c)
+    0x1ce6, // adds r6, r4, #3 (0x0800010e)
+    0x606e, // str r6, [r5, #4] (0x08000110)
+    0x00a1, // lsls r1, r4, #2 (0x08000112)
+    0x4061, // eors r1, r4 (0x08000114)
+    0x60a9, // str r1, [r5, #8] (0x08000116)
+    0x1dca, // adds r2, r1, #7 (0x08000118)
+    0x3a01, // subs r2, #1 (0x0800011a)
+    0x4322, // orrs r2, r4 (0x0800011c)
+    0xe7f4, // b.n 800010a <loop> (0x0800011e)
+];
