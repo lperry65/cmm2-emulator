@@ -1054,7 +1054,12 @@ fn flash_the_controller_erases_is_not_run_from_a_block_cached_before() {
     assert!(matches!(report.stop, Stop::Fault(_)), "{:?}", report.stop);
     assert_eq!(pair.reg(6), 7);
     if cmm2_jit::available() {
-        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+        assert!(
+            pair.counters().granule_changes >= 1,
+            "{:?}",
+            pair.counters()
+        );
+        assert_eq!(pair.counters().cache_flushes, 0, "{:?}", pair.counters());
         assert!(pair.counters().native_blocks >= 2, "{:?}", pair.counters());
     }
 }
@@ -1075,7 +1080,7 @@ fn flash_changed_by_an_operation_the_core_applies_is_not_run_from_a_cached_block
         Stop::InstructionLimit
     );
     assert_eq!(machine.reg(6), 7 * 7);
-    let flushes = jit.counters().cache_flushes;
+    let changes = jit.counters().granule_changes;
     for cpu in [&mut interpreter, &mut machine] {
         cpu.memory().flash_ops().erase(0x081E_0000, 0x2_0000);
         // The step that applies it.
@@ -1091,10 +1096,11 @@ fn flash_changed_by_an_operation_the_core_applies_is_not_run_from_a_cached_block
     assert_eq!(interpreter.instruction_count(), machine.instruction_count());
     if cmm2_jit::available() {
         assert!(
-            jit.counters().cache_flushes > flushes,
+            jit.counters().granule_changes > changes,
             "{:?}",
             jit.counters()
         );
+        assert_eq!(jit.counters().cache_flushes, 0, "{:?}", jit.counters());
     }
 }
 
@@ -1480,8 +1486,113 @@ fn a_flash_subroutine_rewritten_with_plain_stores_runs_as_the_new_code() {
     pair.run(20);
     assert_eq!(pair.reg(6), 7 + 9);
     if cmm2_jit::available() {
-        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+        assert!(
+            pair.counters().granule_changes >= 1,
+            "{:?}",
+            pair.counters()
+        );
+        assert_eq!(pair.counters().cache_flushes, 0, "{:?}", pair.counters());
         assert!(pair.counters().native_blocks >= 4, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn a_loop_in_flash_that_programs_another_granule_every_turn_keeps_its_blocks() {
+    // Three instructions set the loop up and each turn is five.
+    let run = |turns: u64| {
+        let mut pair = Pair::new(&Setup::flash(&programs::FLASH_PROGRAM), 32);
+        pair.run(3 + 5 * turns);
+        assert_eq!(u64::from(pair.reg(4)), turns);
+        assert_eq!(u64::from(pair.reg(5) - 0x081E_0000), 256 * turns);
+        pair.counters()
+    };
+    let (short, long) = (run(20), run(400));
+    if cmm2_jit::available() {
+        assert!(long.native_blocks > 5 * short.native_blocks, "{long:?}");
+        assert_eq!(long.translations, short.translations, "{long:?}");
+        assert_eq!(long.cache_flushes, 0, "{long:?}");
+    }
+}
+
+#[test]
+fn a_loop_in_flash_that_patches_itself_is_translated_again() {
+    // `AXI_PATCH` in flash: the address it writes is its own first instruction there.
+    let mut code = programs::AXI_PATCH;
+    code[..4].copy_from_slice(&[0xF240, 0x1510, 0xF6C0, 0x0500]);
+    let mut pair = Pair::new(&Setup::flash(&code), 32);
+    pair.run(150);
+    // Five turns of one, then seven of three: a block kept across the patch would add one.
+    assert_eq!(pair.reg(0), 26);
+    if cmm2_jit::available() {
+        let counters = pair.counters();
+        assert!(counters.granule_changes >= 1, "{counters:?}");
+        assert!(counters.blocks_dropped >= 1, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
+    }
+}
+
+#[test]
+fn a_block_over_a_flash_granule_boundary_is_built_again_when_either_half_is_patched() {
+    let mut setup = Setup::flash(&programs::FLASH_PATCH_HALVES);
+    setup.far = vec![0xDE00; 0xFC / 2];
+    setup.far.extend(programs::FLASH_ADDS);
+    let mut pair = Pair::new(&setup, 32);
+    // Five instructions of set-up, the call and the subroutine.
+    pair.run(11);
+    assert_eq!(pair.reg(6), 10);
+    // The store, the call and the subroutine again, for each half.
+    for (patched, expected) in [("the first", 28), ("the second", 62)] {
+        let before = drops(pair.counters());
+        pair.run(7);
+        assert_eq!(pair.reg(6), expected, "{patched} half");
+        if cmm2_jit::available() {
+            let [changes, dropped, flushes, translations] = since(&pair, before);
+            assert_eq!([changes, flushes], [1, 0], "{patched} half");
+            assert!(dropped >= 1 && translations >= 1, "{patched} half");
+        }
+    }
+}
+
+#[test]
+fn a_ram_patch_and_a_flash_patch_between_the_same_two_blocks_are_both_seen() {
+    let mut setup = Setup::flash(&programs::BOTH_PATCH);
+    setup.ram = vec![0x3601, 0x4770]; // adds r6,#1; bx lr
+    setup.far = programs::FLASH_SUBROUTINE.to_vec();
+    let firmware = setup.firmware();
+    let (mut interpreter, _) = setup.machine(&firmware);
+    let (mut machine, _) = setup.machine(&firmware);
+    let mut jit = Jit::new();
+    // Set-up and both subroutines once.
+    assert_eq!(interpreter.run_until(13, None), Stop::InstructionLimit);
+    assert_eq!(
+        machine.run_until_with(13, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert_eq!(machine.reg(6), 1 + 7);
+    let before = drops(jit.counters());
+    // The two stores by plain steps, so no block is entered between them.
+    for cpu in [&mut interpreter, &mut machine] {
+        assert_eq!(cpu.step(), None);
+        assert_eq!(cpu.step(), None);
+    }
+    assert_eq!(interpreter.run_until(6, None), Stop::InstructionLimit);
+    assert_eq!(
+        machine.run_until_with(6, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert_eq!(machine.reg(6), 1 + 7 + 2 + 9);
+    assert_eq!(interpreter.reg(6), machine.reg(6));
+    assert_eq!(interpreter.pc(), machine.pc());
+    assert_eq!(interpreter.cycle_count(), machine.cycle_count());
+    if cmm2_jit::available() {
+        let [changes, dropped, flushes, _] = drops(jit.counters());
+        assert_eq!(
+            [changes - before[0], flushes - before[2]],
+            [2, 0],
+            "{:?}",
+            jit.counters()
+        );
+        assert!(dropped - before[1] >= 2, "{:?}", jit.counters());
     }
 }
 
@@ -1555,6 +1666,32 @@ fn a_list_of_written_granules_taken_by_someone_else_is_not_trusted() {
     pair.lockstep.jit().memory().take_changed_granules();
     pair.run(20);
     assert_eq!(pair.reg(1), 10 + 50);
+}
+
+#[test]
+fn a_list_of_written_granules_partly_taken_by_someone_else_drops_the_whole_cache() {
+    // Two blocks in two granules, each leading to the other.
+    let code = sparse(&[
+        (0, &[0x3101, branch(2, 0x200)]),
+        (0x200, &[0x3201, branch(0x202, 0)]),
+    ]);
+    let mut pair = Pair::new(&Setup::ram(&code), 32);
+    pair.run(2 + 40);
+    patch(&mut pair, 0, &[0x3105]);
+    // Another reader takes the list with the first patch on it, and not the second.
+    pair.lockstep.jit().memory().take_changed_granules();
+    patch(&mut pair, 0x200, &[0x3205]);
+    let flushes = pair.counters().cache_flushes;
+    pair.run(40);
+    assert_eq!((pair.reg(1), pair.reg(2)), (60, 60));
+    if cmm2_jit::available() {
+        assert_eq!(
+            pair.counters().cache_flushes,
+            flushes + 1,
+            "{:?}",
+            pair.counters()
+        );
+    }
 }
 
 #[test]

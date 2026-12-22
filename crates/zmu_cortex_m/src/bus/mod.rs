@@ -43,6 +43,12 @@ pub trait Bus {
     /// Checks if given address can be reached via the bus.
     ///
     fn in_range(&self, addr: u32) -> bool;
+
+    /// Told of a write the processor has taken into its own flash array, which no bus sees: the
+    /// address as mapped and the width in bytes. A device that caches what it built from the flash
+    /// overrides it; everything else keeps this, which does nothing. A bus that wraps another one
+    /// must forward it, or the wrapped one is never told and nothing says so.
+    fn code_written(&mut self, _addr: u32, _len: u32) {}
 }
 
 impl Bus for Processor {
@@ -396,6 +402,9 @@ impl Bus for Processor {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::Bus;
     use crate::Processor;
     #[cfg(feature = "armv6m")]
@@ -779,38 +788,84 @@ mod tests {
         assert_eq!(processor.bfar, 0x2001_ffff);
     }
 
-    // The count of writes to the flash array: a translated block's cache reads it, since no other
-    // bus sees these writes.
-    #[test]
-    fn test_every_write_to_the_flash_array_is_counted_and_nothing_else_is() {
-        use crate::core::reset::Reset;
+    // A device on the bus that notes what it is told the flash array took.
+    struct Listener(Rc<RefCell<Vec<(u32, u32)>>>);
+
+    impl Bus for Listener {
+        fn read32(&mut self, _addr: u32) -> Result<u32, Fault> {
+            Ok(0)
+        }
+        fn read16(&self, _addr: u32) -> Result<u16, Fault> {
+            Ok(0)
+        }
+        fn read8(&self, _addr: u32) -> Result<u8, Fault> {
+            Ok(0)
+        }
+        fn write32(&mut self, _addr: u32, _value: u32) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn write16(&mut self, _addr: u32, _value: u16) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn write8(&mut self, _addr: u32, _value: u8) -> Result<(), Fault> {
+            Ok(())
+        }
+        fn in_range(&self, addr: u32) -> bool {
+            (0x4000_0000..0x5000_0000).contains(&addr)
+        }
+        fn code_written(&mut self, addr: u32, len: u32) {
+            self.0.borrow_mut().push((addr, len));
+        }
+    }
+
+    /// A core with a kilobyte of flash at `0x0800_0000`, which holds its vector table.
+    fn flash_core() -> Processor {
         let mut processor = Processor::new();
         let mut image = [0; 1024];
         image[..4].copy_from_slice(&0x2000_1000_u32.to_le_bytes());
         image[4..8].copy_from_slice(&0x0800_0101_u32.to_le_bytes());
         processor.flash_memory_at(0x0800_0000, 1024, &image);
         processor.boot_address = 0x0800_0000;
-        processor.cache_instructions();
-        assert_eq!(processor.code_writes(), 0);
-        processor.write8(0x0800_0000, 1).unwrap();
-        processor.write16(0x0800_0002, 1).unwrap();
-        processor.write32(0x0800_0100, 1).unwrap();
-        assert_eq!(processor.code_writes(), 3);
-        // Reads, writes outside the flash and a write that faults change no flash byte.
-        processor.read32(0x0800_0000).unwrap();
-        processor.write32(0x2000_0000, 1).unwrap();
-        assert!(processor.write32(0x0800_03FE, 1).is_err());
-        assert_eq!(processor.code_writes(), 3);
-        // A reset leaves the count where it was.
-        processor.reset().unwrap();
-        assert_eq!(processor.code_writes(), 3);
+        processor
     }
 
-    // The count is taken with no cache of decoded instructions too.
+    // A translated block's cache hears of a change to the flash this way: no other bus sees
+    // these writes.
     #[test]
-    fn test_a_flash_write_is_counted_before_the_instructions_are_cached() {
-        let mut processor = Processor::new();
-        processor.write32(0, 1).unwrap();
-        assert_eq!(processor.code_writes(), 1);
+    fn test_the_device_is_told_of_every_write_to_the_flash_array_and_of_nothing_else() {
+        use crate::core::reset::Reset;
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let mut processor = flash_core();
+        processor.device(Some(Box::new(Listener(told.clone()))));
+        // Before the instructions are cached and after.
+        for cached in [false, true] {
+            if cached {
+                processor.cache_instructions();
+            }
+            processor.write8(0x0800_0201, 1).unwrap();
+            processor.write16(0x0800_0202, 1).unwrap();
+            processor.write32(0x0800_0300, 1).unwrap();
+            assert_eq!(
+                told.take(),
+                [(0x0800_0201, 1), (0x0800_0202, 2), (0x0800_0300, 4)],
+                "cached: {cached}"
+            );
+        }
+        // Reads, writes to the RAM, a device and a core register, and a write that faults.
+        processor.read32(0x0800_0000).unwrap();
+        processor.write32(0x2000_0000, 1).unwrap();
+        processor.write32(0x4000_0000, 1).unwrap();
+        processor.write32(0xE000_ED0C, 0x05FA_0300).unwrap();
+        assert!(processor.write32(0x0800_03FE, 1).is_err());
+        processor.reset().unwrap();
+        assert_eq!(told.take(), []);
+    }
+
+    #[test]
+    fn test_a_write_to_the_flash_array_with_no_device_is_taken() {
+        let mut processor = flash_core();
+        processor.cache_instructions();
+        processor.write32(0x0800_0300, 7).unwrap();
+        assert_eq!(processor.read32(0x0800_0300), Ok(7));
     }
 }

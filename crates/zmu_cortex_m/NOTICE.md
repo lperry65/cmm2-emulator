@@ -854,15 +854,18 @@ also on, `build.rs` stops.
   getter fails it. `the_mask_state_reports_what_real_instructions_set` in `tests/exports.rs`
   drives MSR, CPSID and an SVC and reads the results back, `the_mask_state_reads_the_defaults`
   there checks the reset state, and both call the export from outside the crate.
-- The fifth export (issue 74, M2, 2026-12-22): `Processor::code_writes` returns how many bus
-  writes the flash array has taken, so that a cache of code built from flash can tell that a byte
-  may have changed. A store to flash goes into the core's own array, which no other part of the
-  machine sees, and on this chip programming the flash is such stores. The count is taken in
-  `recache`, which every write to the array passes through and nothing else calls, only grows,
-  and is left alone by a reset. Replacing the array (`flash_memory`, `flash_memory_at`) is
-  configuration and is not counted. It writes nothing. The unit tests
-  `test_every_write_to_the_flash_array_is_counted_and_nothing_else_is` and
-  `test_a_flash_write_is_counted_before_the_instructions_are_cached` pin it.
+- A notification (issue 74, M2, 2026-12-22): `Bus::code_written`, with an empty default, which
+  the processor calls on its device for each write its flash array takes, with the address as
+  mapped and the width. A store to flash goes into the core's own array, which no other part of
+  the machine sees, and on this chip programming the flash is such stores, so a cache of code
+  built from flash needs to be told. The call is made in `recache`, which every one of those
+  writes goes through (the three widths of the bus), before it returns early for want of decoded
+  instructions; a write that faults does not reach it. Replacing the array (`flash_memory`,
+  `flash_memory_at`) is configuration and is not told. `RAM`, `FlashMemory` and `Processor`
+  inherit the empty method, which means nothing for them. A bus that wraps another must forward
+  it, or the wrapped one is never told and nothing fails.
+  `test_the_device_is_told_of_every_write_to_the_flash_array_and_of_nothing_else` and
+  `test_a_write_to_the_flash_array_with_no_device_is_taken` pin it.
 - The CONTROL byte is pinned against a second route to the same state (issue 74, M0,
   2026-11-26). Comparing the getter with itself cannot see a fault in the getter, and a getter
   packed as `u8::from(self.control) & 0b11` kept the whole suite green before this: the harness

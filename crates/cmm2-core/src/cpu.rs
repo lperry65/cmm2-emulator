@@ -505,6 +505,10 @@ impl Bus for Bridge {
         Ok(())
     }
 
+    fn code_written(&mut self, addr: u32, len: u32) {
+        self.0.borrow_mut().flash_written(addr, len);
+    }
+
     fn in_range(&self, addr: u32) -> bool {
         !core_register(addr)
     }
@@ -608,7 +612,7 @@ impl Cpu {
     }
 
     /// Carries out the flash changes the controller asked for. They go through the core's own
-    /// writes, which also refresh its decoded instructions and count as flash writes.
+    /// writes, which also refresh its decoded instructions and test the flash's marks.
     fn apply(&mut self, ops: Vec<FlashOp>) {
         for op in ops {
             match op {
@@ -749,24 +753,16 @@ impl Cpu {
         self.processor.mask_state()
     }
 
-    /// The code-change counter a block cache compares: the map's count of writes to marked RAM
-    /// granules, plus the core's count of writes to its flash. Both only grow, so the sum moves
-    /// exactly when one of them does, and a cached block built from RAM (its bytes marked with
-    /// `MemoryMap::mark_code`) or from flash is current while the sum stays. The map's
-    /// `take_changed_granules` says which RAM granules changed, and `flash_writes` whether the
-    /// flash did. Every write that can change a byte a cached block was built from reaches one
-    /// of the two counts: a write to a marked RAM granule reaches the first, and a write to the
-    /// flash (a guest store, an FMC erase, `load_settings` or `load_persistent`) the second.
-    /// Stores into the DTCM are counted by neither, because `plan_block` refuses DTCM blocks and
-    /// no cached code there can go stale. A reader of the list must follow the rule on
-    /// `MemoryMap::take_changed_granules`, whose counter is this sum less `flash_writes`.
+    /// The code-change counter a block cache compares: the map's count of writes to marked
+    /// granules of RAM and flash. It only grows, and a cached block whose bytes were marked with
+    /// `MemoryMap::mark_code` is current while it stays. The map's `take_changed_granules` says
+    /// which granules changed; a reader of that list must follow the rule given there. Every
+    /// write that can change a byte a cached block was built from reaches the map: a store to
+    /// RAM goes through it, and the core tells it of each write to the flash (a guest store, an
+    /// FMC erase, `load_settings` or `load_persistent`). Stores into the DTCM do not, because
+    /// `plan_block` refuses DTCM blocks and no cached code there can go stale.
     pub fn code_generation(&self) -> u64 {
-        self.memory.borrow().generation() + self.flash_writes()
-    }
-
-    /// How many writes the core's flash has taken: guest stores, applied erases and loads.
-    pub fn flash_writes(&self) -> u64 {
-        self.processor.code_writes()
+        self.memory.borrow().generation()
     }
 
     /// The IT state of the instruction stream, as `Processor::get_itstate` reports it. The

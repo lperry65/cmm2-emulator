@@ -90,11 +90,12 @@ throttle costs latency, not the check. The test
 file, plants one RAM byte and has it named at instruction 5 with `ram_every` 1 and at instruction
 8 with `ram_every` 8.
 
-## The five exports from the core
+## What the core gives the JIT
 
 The JIT will keep its own register context and copy it to and from the `Processor` at a block
-boundary, and its cache has to know when the flash has changed. For that the core exports five
-small things, all of them documented in `crates/zmu_cortex_m/NOTICE.md`:
+boundary, and its cache has to know when the flash has changed. For that the core exports four
+small things and sends one notification, all of them documented in
+`crates/zmu_cortex_m/NOTICE.md`:
 
 - `Processor::set_itstate` puts back the IT state of code a JIT hands to the interpreter.
 - `Processor::account_cycles` charges a block's cycles in one call.
@@ -102,8 +103,8 @@ small things, all of them documented in `crates/zmu_cortex_m/NOTICE.md`:
   the result the interpreter's per-cycle loop gives.
 - `Processor::mask_state` returns PRIMASK, FAULTMASK, BASEPRI, the CONTROL bits and the mode,
   read-only, so the harness can compare them.
-- `Processor::code_writes` counts the writes the flash array has taken, read-only, for the block
-  cache.
+- `Bus::code_written` tells the machine's memory of each write the flash array takes, with its
+  address and width, for the block cache.
 
 ## M1: the translating strategy
 
@@ -139,25 +140,26 @@ The last two make the interpreter take the event at the instruction where it hap
 is counted against the first of these that was true.
 
 **The cache and invalidation.** The cache holds a block per guest address. The memory map
-divides each of its RAM regions into granules of 256 bytes and keeps a mark for each. When the
-strategy caches an entry it marks every granule that holds a byte of an instruction the entry
-depends on, including an entry that only says "step this one". So every entry built from RAM has
-its granules marked, and an index from granule to entries says which entries those are.
+divides each of its RAM regions, and the flash window, into granules of 256 bytes and keeps a
+mark for each. When the strategy caches an entry it marks every granule that holds a byte of an
+instruction the entry depends on, including an entry that only says "step this one". So every
+entry has its granules marked, and an index from granule to entries says which entries those
+are.
 
 A write that lands in a marked granule clears the mark, puts the granule on a list and moves a
 change counter. A write of several bytes tests every granule it touches, and `MemoryMap::load`
 does the same. A write to an unmarked granule, to a device or to nothing records nothing. The
-core's flash is not in the map, and programming it is ordinary stores, so the `zmu_cortex_m` fork
-counts the writes its flash array takes (`Processor::code_writes`), whether they come from a
-store, an erase or a load of saved flash.
+bytes of the flash are not in the map but in the core, and programming it is ordinary stores, so
+the `zmu_cortex_m` fork tells the map of each write its flash array takes (`Bus::code_written`),
+whether it comes from a store, an erase or a load of saved flash. The map keeps the flash's
+marks and nothing else of it, so RAM and flash follow one rule.
 
-At every block entry the strategy compares one number, the change counter plus the flash writes.
-If it has not moved, the cache is current. If it has, the strategy takes the list of written
-granules and drops the entries that depend on one of them. If the flash was written it drops the
-whole cache instead. It also drops the whole cache if the list is shorter than the counter's
-movement, because then something else has taken the list. A translated block holds no store, so
-no block can change its own bytes while it runs. Nothing is cached from DTCM, whose stores
-nothing counts.
+At every block entry the strategy compares one number, the change counter. If it has not moved,
+the cache is current. If it has, the strategy takes the list of written granules and drops the
+entries that depend on one of them. It drops the whole cache if the list is shorter than the
+counter's movement, because then something else has taken the list. A translated block holds no
+store, so no block can change its own bytes while it runs. Nothing is cached from DTCM, whose
+stores nothing counts.
 
 Each translation takes a region of the 4 MiB pool (192 bytes an instruction and 16 over, rounded
 up to whole 4 KiB pages, so a block of 32 instructions takes two pages and a short one takes
@@ -173,6 +175,13 @@ with about 3,700 translations and 80 drops in a window. Then it stormed: 0.6 mil
 a second from 100 to 110 million (3,342,493 translations, 1,116,212 drops), 0.7 from 110 to 120
 million (2,955,671 and 987,130) and 0.5 from 130 to 140 million (3,595,650 and 1,200,949). The
 interpreter ran at 42 to 79 in the windows I printed. I stopped the run at 140 million.
+
+Later that day RAM had granules, but a write to the flash still dropped the whole cache, because
+the core only counted those writes. In one window of 10 million instructions of the RC6 boot,
+from 180 to 190 million, during its setup, 56,704 flash writes came with 156,797 translations
+and 24,090 drops of the whole cache (several writes can share one), and the JIT ran at 7.9
+million instructions a second where the interpreter ran at 52.6. None of the flash writes of
+either boot lands in a granule that holds cached code.
 
 **The per-instruction fallback.** A block that reaches an instruction it does not translate runs
 the part before it natively, and the interpreter steps that instruction on the next call. A block
@@ -219,12 +228,14 @@ both machines, with the whole of RAM compared every 1,000 blocks of 32. The filt
 `to_the_prompt` selects it.
 
 Each asserts that the run agrees with the interpreter, that `internal_errors` is 0, that the
-counts add up, and that native blocks ran. The 50 million runs also assert that the pool rotated
-and the cache was flushed, and the runs to the prompt that the cache was flushed more often than
-the pool rotated and that written granules dropped blocks, so the real firmware exercises all of
-it. The loops that store in every turn (below) are in `crates/cmm2-jit/tests/lockstep.rs`, with
-shorter checks that run with the ordinary tests and two measurements that are ignored and need
-no firmware:
+counts add up, and that native blocks ran. The 50 million runs use a pool of 256 KiB, so that it
+rotates often, and assert that it rotated and that the cache was flushed. The runs to the prompt
+assert that the cache was flushed exactly as often as the pool rotated, and that written
+granules dropped blocks. RAM alone satisfies the granule counts: no flash write of either boot
+lands on cached code, so the flash's rule is witnessed by the tests of the map, the core and the
+lockstep programs, and not by the real firmware. The loops that store in every turn (below) are
+in `crates/cmm2-jit/tests/lockstep.rs`, with shorter checks that run with the ordinary tests and
+two measurements that are ignored and need no firmware:
 
     cargo test -p cmm2-jit --release --test lockstep -- --ignored --nocapture for_
 
@@ -236,25 +247,24 @@ interpreter.
 
 | Run | Instructions | Native share | Translations | Flushes | Rotations | Host time |
 |---|---|---|---|---|---|---|
-| 7.00.00b5, block 32 | 50,000,000 | 63.3% (31,663,697) | 6,535 | 281 | 6 | 2.5 s |
-| 7.00.00RC6, block 32 | 50,000,000 | 64.7% (32,335,082) | 6,771 | 280 | 6 | 2.4 s |
-| 7.00.00b5 to the prompt | 611,000,000 | 76.6% (468,128,442) | 17,236 | 542 | 16 | 56 s |
-| 7.00.00RC6 to the prompt | 594,000,000 | 76.9% (456,734,318) | 180,113 | 24,388 | 175 | 51 s |
+| 7.00.00b5, block 32, 256 KiB pool | 50,000,000 | 63.3% (31,663,697) | 33,289 | 520 | 520 | 2.7 s |
+| 7.00.00RC6, block 32, 256 KiB pool | 50,000,000 | 64.7% (32,335,082) | 41,961 | 655 | 655 | 2.7 s |
+| 7.00.00b5 to the prompt | 611,000,000 | 76.6% (468,128,442) | 13,820 | 13 | 13 | 50 s |
+| 7.00.00RC6 to the prompt | 594,000,000 | 76.9% (456,734,318) | 14,866 | 14 | 14 | 48 s |
 | store loop, block 32 | 20,000,000 | 70.7% (14,147,729) | 9 | 0 | 0 | 1.1 s |
 | own-granule loop, block 32 | 2,000,000 | 78.1% (1,562,499) | 837,499 | 817 | 817 | 4.4 s |
 
 On the way to the prompt, written granules dropped blocks 32 times (34 blocks) on b5 and 33 times
-(241 blocks) on RC6. The first 50 million instructions drop none. RC6 flushes much more than b5
-because it writes the flash during its setup, and the next block entry after a flash write drops
-the whole cache. In one window of 10 million instructions, from 180 to 190 million, 56,704 flash
-writes came with 156,797 translations and 24,090 flushes (several writes can share one), and the
-JIT ran at 7.9 million instructions a second where the interpreter ran at
-52.6. Every other window of both boots ran at more than half the interpreter's speed. These
-speeds are from each machine run on its own up to 650 million instructions, the two in turn on one
-core, taking the best of three runs for each window. A larger pool does not change the slow
-window: with 64 MiB in place of 4 it ran at about the same speed.
+(306 blocks) on RC6. The first 50 million instructions drop none, and every flush in the runs
+above is a rotation. In the window of the RC6 boot that the old rule made slow, from 180 to 190
+million, there are now 3,366 translations and 4 flushes, all of them rotations, and the JIT runs at
+34.7 million instructions a second where the interpreter runs at 57.8. Over the first 650 million
+instructions the JIT took 13.1 s on b5 and 13.4 s on RC6, and the interpreter 8.9 and 9.1 s. In
+windows of 10 million instructions the JIT ran at 0.57 to 0.89 of the interpreter's speed, so it
+is slower in every one. These speeds are from each machine run on its own, the two in turn on one
+core, taking the best of three runs for each window.
 
-The stub's run of the same 50 million b5 instructions took 5.4 s. That is the cost of the stub
+The stub's run of the same 50 million b5 instructions took 5.2 s. That is the cost of the stub
 and the comparisons, not a measure of the JIT, which here runs next to the interpreter.
 
 The native share is a number I report; M1 does not depend on it. It is the share of each boot as
@@ -267,10 +277,11 @@ had left. The entry check refused 5,144 blocks on b5 and 5,774 on RC6, mostly fo
 by instruction. At a block of 1, 37.7% of 100,000 boot instructions were native, and at a block of
 32, 57.3%: those runs are the first 100,000 instructions only.
 
-The pool and the emitter, from the two 50 million runs: the time in the pool was 0.012 s, which
-is about 0.5% of the host time, and 1.84 and 1.80 microseconds for each translation, against 1.78
-and 1.83 in the emitter. I had set two limits to watch: pool time above about 10% of host time,
-or pool cost for each translation above about twice the emit cost. The boot runs are under both.
+The pool and the emitter, from the two 50 million runs, which rotate the small pool hundreds of
+times: the time in the pool was 0.065 and 0.081 s, which is 2 to 3% of the host time, and 1.96
+and 1.94 microseconds for each translation, against 1.64 in the emitter on each. I had set two
+limits to watch: pool time above about 10% of host time, or pool cost for each translation above
+about twice the emit cost. The boot runs are under both.
 
 Two store loops are guest programs that never end and store to AXI SRAM in every turn, between
 runs of ALU instructions (`crates/cmm2-jit/tests/lockstep/programs.rs`). I chose guest loops
@@ -279,13 +290,13 @@ to granules that hold no code, so its blocks are built once: 9 translations in 2
 instructions. The worst case is a loop that stores into the granule it runs from, so that every
 turn drops its blocks and builds them again. In 2 million instructions that made 837,499
 translations, 399,999 granule changes and 817 rotations. The pool took 1.4 s of the 4.4 s of host
-time, 32%, and 1.69 microseconds for each translation, against 1.55 for the emitter. So the share
+time, 32%, and 1.69 microseconds for each translation, against 1.56 for the emitter. So the share
 crosses the first limit and the cost for each translation stays under the second. The share is of
 a host time that includes the interpreter's machine, so it would be higher with the translator
 alone. That keeps packing translated code into dual-mapped pages on the list for M5.
 
 The two planted-byte tests took 0.6 s together. The 100,000-instruction runs took about 2.4 s at
-a block of 32 and 76.6 s at a block of 1, where the stub took 77.0 s: the whole-RAM comparison at
+a block of 32 and 75.2 s at a block of 1, where the stub took 76.5 s: the whole-RAM comparison at
 every block is nearly all of that time.
 
 ## What comes next

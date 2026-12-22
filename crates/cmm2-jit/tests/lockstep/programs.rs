@@ -550,3 +550,75 @@ pub const FLASH_PATCH: [u16; 14] = [
     0x0000, // 0x08000118 .word 0x081e0000
     0x081e, // 0x0800011a (second half)
 ];
+
+/// A loop that never ends and programs the first word of another flash granule of bank 2 sector
+/// 7 in every turn. Assembled for ARMv7-M Thumb at 0x08000100.
+pub const FLASH_PROGRAM: [u16; 10] = [
+    0xf240, // movw r5, #0 (0x08000100)
+    0x0500, // (second half) (0x08000102)
+    0xf6c0, // movt r5, #2078 (0x08000104)
+    0x051e, // (second half) (0x08000106)
+    0x2400, // movs r4, #0 (0x08000108)
+    0x3401, // adds r4, #1 (0x0800010a)
+    0x602c, // str r4, [r5, #0] (0x0800010c)
+    0x35ff, // adds r5, #255 (0x0800010e)
+    0x3501, // adds r5, #1 (0x08000110)
+    0xe7fa, // b.n 800010a <loop> (0x08000112)
+];
+
+/// Calls the subroutine 0xFC bytes into bank 2 sector 7, then twice writes over one of its adds
+/// with a plain store and calls it again: first the second add, before the granule boundary,
+/// then the fourth, after it. Assembled for ARMv7-M Thumb at 0x08000100.
+pub const FLASH_PATCH_HALVES: [u16; 18] = [
+    0x4c06, // 0x08000100 ldr r4, [pc, #24]
+    0x4d07, // 0x08000102 ldr r5, [pc, #28]
+    0xf243, // 0x08000104 movw r2, #0x360a
+    0x620a, // 0x08000106 (second half)
+    0xf243, // 0x08000108 movw r3, #0x3614
+    0x6314, // 0x0800010a (second half)
+    0x2600, // 0x0800010c movs r6, #0
+    0x47a0, // 0x0800010e blx r4
+    0x802a, // 0x08000110 strh r2, [r5, #0]
+    0x47a0, // 0x08000112 blx r4
+    0x80ab, // 0x08000114 strh r3, [r5, #4]
+    0x47a0, // 0x08000116 blx r4
+    0xe7fe, // 0x08000118 b.n 8000118
+    0xbf00, // 0x0800011a nop
+    0x00fd, // 0x0800011c .word 0x081e00fd
+    0x081e, // 0x0800011e (second half)
+    0x00fe, // 0x08000120 .word 0x081e00fe
+    0x081e, // 0x08000122 (second half)
+];
+
+/// The subroutine `FLASH_PATCH_HALVES` calls: `adds r6,#1`, `#2`, `#3`, `#4`; `bx lr`.
+pub const FLASH_ADDS: [u16; 5] = [0x3601, 0x3602, 0x3603, 0x3604, 0x4770];
+
+/// Calls a subroutine in AXI SRAM and one at the start of bank 2 sector 7, writes over the first
+/// instruction of each with two plain stores in a row, and calls both again. Assembled for
+/// ARMv7-M Thumb at 0x08000100.
+pub const BOTH_PATCH: [u16; 24] = [
+    0x4c07, // 0x08000100 ldr r4, [pc, #28]
+    0x4f08, // 0x08000102 ldr r7, [pc, #32]
+    0x4d08, // 0x08000104 ldr r5, [pc, #32]
+    0x4909, // 0x08000106 ldr r1, [pc, #36]
+    0xf243, // 0x08000108 movw r2, #0x3602
+    0x6202, // 0x0800010a (second half)
+    0xf243, // 0x0800010c movw r3, #0x3609
+    0x6309, // 0x0800010e (second half)
+    0x2600, // 0x08000110 movs r6, #0
+    0x47a0, // 0x08000112 blx r4
+    0x47b8, // 0x08000114 blx r7
+    0x802a, // 0x08000116 strh r2, [r5, #0]
+    0x800b, // 0x08000118 strh r3, [r1, #0]
+    0x47a0, // 0x0800011a blx r4
+    0x47b8, // 0x0800011c blx r7
+    0xe7fe, // 0x0800011e b.n 800011e
+    0x0001, // 0x08000120 .word 0x24000001
+    0x2400, // 0x08000122 (second half)
+    0x0001, // 0x08000124 .word 0x081e0001
+    0x081e, // 0x08000126 (second half)
+    0x0000, // 0x08000128 .word 0x24000000
+    0x2400, // 0x0800012a (second half)
+    0x0000, // 0x0800012c .word 0x081e0000
+    0x081e, // 0x0800012e (second half)
+];

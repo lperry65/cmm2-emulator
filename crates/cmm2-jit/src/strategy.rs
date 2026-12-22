@@ -15,19 +15,18 @@
 //! holds the pool's [`Slot`] for the block's region, what the guard needs to know of the block,
 //! and the granules of [`GRANULE_BYTES`] bytes that the instructions it depends on lie in. An
 //! `Interpret` entry depends on its one instruction. The strategy marks those bytes in the
-//! machine's memory as it caches the entry, so the invariant is: every live entry built from RAM
-//! has all its granules marked, or has a granule on the memory's list of written ones, or the
-//! counter has moved further than that list accounts for, because another reader took it. An
+//! machine's memory as it caches the entry, in RAM and flash alike, so the invariant is: every
+//! live entry has all its granules marked, or has one on the memory's list of written ones, or
+//! the counter has moved further than that list accounts for, because another reader took it. An
 //! index from granule to entries finds what a write touched.
 //!
 //! At block entry the strategy compares one number, `Cpu::code_generation`. If it has not moved,
-//! the cache is current. If it has, the strategy takes the list of written granules and drops the
-//! entries that overlap one, or, if the flash was written, drops everything: the flash is not
-//! marked, because the core only counts its writes. A rotation of the pool drops everything too,
-//! because the slots of the old mapping name nothing in the new one. A flush only clears the
-//! table and never unmaps. Blocks in the DTCM are never built: `plan_block` refuses them,
-//! because no counter sees a store to that window. A translated block holds no store, so no block
-//! can change its own bytes while it runs; native stores would need a rule of their own.
+//! the cache is current. If it has, the strategy takes the list of written granules and drops
+//! the entries that overlap one. A rotation of the pool drops everything, because the slots of
+//! the old mapping name nothing in the new one. A flush only clears the table and never unmaps.
+//! Blocks in the DTCM are never built: `plan_block` refuses them, because no counter sees a
+//! store to that window. A translated block holds no store, so no block can change its own bytes
+//! while it runs; native stores would need a rule of their own.
 //!
 //! The pool is made when the first block needs it. If the host refuses memory, at that point or
 //! later, the strategy is the interpreter for the rest of the run, with the cache dropped.
@@ -103,8 +102,6 @@ pub struct Jit {
     index: HashMap<u32, Vec<u32>>,
     /// The generation the cache was last judged against; `None` before the first block.
     generation: Option<u64>,
-    /// The flash writes counted when it was.
-    flash_writes: u64,
     counters: Counters,
 }
 
@@ -131,7 +128,6 @@ impl Jit {
             cache: HashMap::new(),
             index: HashMap::new(),
             generation: None,
-            flash_writes: 0,
             counters: Counters::default(),
         }
     }
@@ -185,20 +181,15 @@ impl Jit {
         }
     }
 
-    /// Drops what the writes since the last block have made stale: everything if the flash was
-    /// written, otherwise the entries of the written granules. The list of written granules is
-    /// taken once, so another reader of the same memory (a second `Jit` on the `Cpu`) can
-    /// empty it first. Each listed granule moves the generation by one, so a list shorter than
-    /// the generation's movement has lost some, and everything is dropped.
+    /// Drops the entries of the granules written since the last block. The list of them is taken
+    /// once, so another reader of the same memory (a second `Jit` on the `Cpu`) can empty it
+    /// first. Each listed granule moves the generation by one, so a list shorter than the
+    /// generation's movement has lost some, and everything is dropped.
     fn invalidate(&mut self, cpu: &mut Cpu, generation: u64) {
-        let flash_writes = cpu.flash_writes();
         let changed = cpu.memory().take_changed_granules();
         if let Some(seen) = self.generation {
-            // Wrapping, so that counts which do not follow from the last ones read as a loss.
-            let recorded = generation
-                .wrapping_sub(flash_writes)
-                .wrapping_sub(seen.wrapping_sub(self.flash_writes));
-            if flash_writes != self.flash_writes || recorded != changed.len() as u64 {
+            // Wrapping, so that a count which does not follow from the last one reads as a loss.
+            if generation.wrapping_sub(seen) != changed.len() as u64 {
                 self.flush_cache();
             } else {
                 for granule in changed {
@@ -208,7 +199,6 @@ impl Jit {
             }
         }
         self.generation = Some(generation);
-        self.flash_writes = flash_writes;
     }
 
     /// The host refused memory: stop translating for the rest of the run.

@@ -1,6 +1,8 @@
 use super::*;
 use crate::ds3231::STATE_SIZE;
-use crate::{AccessKind, B5, FLASH_BASE, Firmware, PeripheralAccess, RC6, Svd, UnmappedAccess};
+use crate::{
+    AccessKind, B5, FLASH_BASE, Firmware, GRANULE_BYTES, PeripheralAccess, RC6, Svd, UnmappedAccess,
+};
 use crate::{Console, FLASH_REGS_BASE, FLASH_REGS_SIZE, FlashController, cmm2_memory};
 use crate::{Ds3231Slot, SdSlot, TIM16_BASE, TIMER_SIZE, Timer};
 use crate::{GPIO_PORT_SIZE, Gpio, RCC_BASE, RCC_SIZE, RTC_BASE, RTC_SIZE, Rcc, Rtc};
@@ -1134,8 +1136,8 @@ impl crate::Peripheral for Ticking {
     }
 }
 
-// The change counter, which the JIT's block cache compares: it must move when a marked RAM
-// granule is written and on every write to the core's flash, which the map never sees.
+// The change counter, which the JIT's block cache compares: it must move when a marked granule
+// is written, in RAM through the map or in the core's own flash.
 
 // —— Block enter/exit hand-off (M1): the JIT copies the registers and flags out with
 // `block_enter`, runs its block over that context, and puts them back with `block_exit`, which
@@ -1326,76 +1328,104 @@ fn guest_stores_to_marked_granules_move_the_generation_as_seen_from_the_cpu() {
     );
 }
 
+/// Marks the granule at each address.
+fn mark_each(cpu: &Cpu, granules: &[u32]) {
+    for &granule in granules {
+        cpu.memory().mark_code(granule, 1);
+    }
+}
+
 #[test]
-fn a_guest_store_to_flash_of_each_width_is_counted() {
+fn a_guest_store_to_a_marked_flash_granule_of_each_width_is_listed() {
     // movw r1,#0; movt r1,#0x081e; movs r0,#0x5a; strb r0,[r1]; strh r0,[r1,#2];
     // str r0,[r1,#4]; b .
     let code = [
         0xF240, 0x0100, 0xF6C0, 0x011E, 0x205A, 0x7008, 0x8048, 0x6048, 0xE7FE,
     ];
+    let mut unmarked = cpu(&code);
+    unmarked.run(6);
+    assert_eq!(unmarked.code_generation(), 0);
+
     let mut cpu = cpu(&code);
     cpu.run(3);
-    assert_eq!(cpu.flash_writes(), 0);
-    assert_eq!(cpu.code_generation(), 0);
     for count in 1..=3 {
+        mark_each(&cpu, &[FLASH_WORD]);
+        assert_eq!(cpu.code_generation(), count - 1);
         cpu.run(1);
-        assert_eq!(cpu.flash_writes(), count, "store {count}");
         assert_eq!(cpu.code_generation(), count, "store {count}");
+        assert_eq!(cpu.memory().take_changed_granules(), vec![FLASH_WORD]);
     }
     assert_eq!(cpu.read32(FLASH_WORD), 0x005A_FF5A);
     assert_eq!(cpu.read32(FLASH_WORD + 4), 0x5A);
 }
 
+// The store's width has to reach the map, or the second granule's mark is missed.
 #[test]
-fn an_applied_flash_erase_moves_the_generation() {
+fn a_guest_word_stored_over_a_flash_granule_boundary_is_listed_in_the_second() {
+    // movw r1,#0xfe; movt r1,#0x081e; str r0,[r1]; b .
+    let code = [0xF240, 0x01FE, 0xF6C0, 0x011E, 0x6008, 0xE7FE];
+    let second = FLASH_WORD + GRANULE_BYTES;
+    let mut cpu = cpu(&code);
+    mark_each(&cpu, &[second]);
+    cpu.run(3);
+    assert_eq!(cpu.memory().take_changed_granules(), vec![second]);
+}
+
+#[test]
+fn an_applied_flash_erase_lists_the_marked_granules_it_covers() {
     let mut cpu = cpu(&SPIN);
     cpu.processor
         .write32(FLASH_WORD, 0)
         .expect("flash takes a word");
-    let before = (cpu.code_generation(), cpu.flash_writes());
+    let inside = [FLASH_WORD, FLASH_WORD + 0x2_0000 - GRANULE_BYTES];
+    mark_each(&cpu, &inside);
+    mark_each(&cpu, &[FLASH_WORD - GRANULE_BYTES]);
     cpu.memory().flash_ops().erase(FLASH_WORD, 0x2_0000);
     cpu.step();
     // Second route: the erase landed in the core's own array.
     assert_eq!(cpu.read32(FLASH_WORD), 0xFFFF_FFFF);
-    assert!(cpu.code_generation() > before.0);
-    assert!(cpu.flash_writes() > before.1);
+    assert_eq!(cpu.memory().take_changed_granules(), inside);
 }
 
 #[test]
-fn a_reset_leaves_the_flash_write_count_and_the_generation_where_they_were() {
+fn a_reset_leaves_the_generation_where_it_was() {
     let mut cpu = cpu(&SPIN);
+    mark_each(&cpu, &[FLASH_WORD]);
     cpu.processor
         .write32(FLASH_WORD, 0)
         .expect("flash takes a word");
-    cpu.memory().mark_code(0x2400_0000, 1);
-    let before = (cpu.code_generation(), cpu.flash_writes());
-    assert_eq!(before, (1, 1));
+    mark_each(&cpu, &[0x2400_0000, FLASH_WORD]);
+    assert_eq!(cpu.code_generation(), 1);
     cpu.reset();
-    assert_eq!((cpu.code_generation(), cpu.flash_writes()), before);
+    assert_eq!(cpu.code_generation(), 1);
 }
 
 #[test]
-fn loading_saved_flash_and_settings_is_counted() {
+fn loading_saved_flash_and_settings_lists_the_marked_granules_written() {
     let mut cpu = Cpu::new(
         &image(&SPIN, &[]).with_profile(&crate::B5),
         MemoryMap::new(),
         Irqs::new(),
     )
     .unwrap();
+    let region = crate::B5.regions[1];
+    let last = region.addr + region.len - GRANULE_BYTES;
+    let outside = [FLASH_BASE, region.addr - GRANULE_BYTES];
     let saved = cpu.persistent().unwrap();
-    let before = cpu.flash_writes();
+    mark_each(&cpu, &[region.addr, last]);
+    mark_each(&cpu, &outside);
     cpu.load_persistent(&saved).unwrap();
-    assert!(cpu.flash_writes() > before);
+    assert_eq!(cpu.memory().take_changed_granules(), [region.addr, last]);
 
-    let region = crate::B5.regions[0];
     let settings = crate::Settings {
         entries: vec![(region.addr, vec![0; 32])],
         clock: [0, 0x0000_2101],
         ds3231: None,
     };
-    let before = cpu.code_generation();
+    mark_each(&cpu, &[region.addr, region.addr + GRANULE_BYTES]);
+    mark_each(&cpu, &outside);
     cpu.load_settings(&settings).unwrap();
-    assert!(cpu.code_generation() > before);
+    assert_eq!(cpu.memory().take_changed_granules(), [region.addr]);
 }
 
 #[test]

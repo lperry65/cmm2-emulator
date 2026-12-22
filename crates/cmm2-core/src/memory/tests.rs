@@ -1,5 +1,5 @@
 use super::*;
-use crate::{FLASH_BASE, Svd};
+use crate::{FLASH_BASE, FLASH_SIZE, Svd};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -1187,4 +1187,131 @@ fn a_reset_leaves_the_generation_the_marks_and_the_ram_alone() {
     assert_eq!(m.read32(0x2400_0000), 4);
     m.write32(0x2400_0000, 5);
     assert_eq!(m.generation(), 1);
+}
+
+// The flash bytes are the core's. The map holds only its marks, and hears of a write to it from
+// the core.
+
+const FLASH_END: u32 = FLASH_BASE + FLASH_SIZE as u32;
+
+#[test]
+fn a_flash_granule_is_recorded_once_and_only_while_it_is_marked() {
+    let granule = FLASH_BASE + 5 * G;
+    let mut m = MemoryMap::new();
+    m.flash_written(granule, 4);
+    assert_eq!(m.generation(), 0, "nothing was marked");
+    m.mark_code(granule + 8, 4);
+    m.flash_written(granule + 0x40, 4);
+    assert_eq!(m.generation(), 1);
+    // A second write finds no mark, and records nothing.
+    m.flash_written(granule + 8, 2);
+    assert_eq!(m.generation(), 1);
+    assert_eq!(m.take_changed_granules(), vec![granule]);
+    assert_eq!(m.take_changed_granules(), Vec::<u32>::new());
+    m.mark_code(granule, 1);
+    m.flash_written(granule, 1);
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.take_changed_granules(), vec![granule]);
+}
+
+#[test]
+fn the_first_and_last_granule_of_the_flash_are_seen() {
+    for granule in [FLASH_BASE, FLASH_END - G] {
+        for addr in [granule, granule + G - 1] {
+            let mut m = MemoryMap::new();
+            m.mark_code(granule, 1);
+            m.flash_written(addr, 1);
+            assert_eq!(m.take_changed_granules(), vec![granule], "{addr:#010x}");
+        }
+        // The byte on each side of the granule is another granule's, or nobody's.
+        let mut m = MemoryMap::new();
+        m.mark_code(granule, G);
+        m.flash_written(granule.wrapping_sub(1), 1);
+        m.flash_written(granule + G, 1);
+        assert_eq!(m.generation(), 0, "{granule:#010x}");
+    }
+}
+
+#[test]
+fn a_flash_write_over_a_boundary_tests_each_of_its_two_granules() {
+    let first = FLASH_BASE + 2 * G;
+    let second = first + G;
+    for marked in [first, second] {
+        for (addr, size) in [(second - 2, 4), (second - 3, 4), (second - 1, 2)] {
+            let mut m = MemoryMap::new();
+            m.mark_code(marked, 1);
+            m.flash_written(addr, size);
+            assert_eq!(
+                m.take_changed_granules(),
+                vec![marked],
+                "{size} at {addr:#010x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn marking_a_span_that_runs_past_the_end_of_the_flash_marks_what_is_in_it() {
+    let mut m = MemoryMap::new();
+    m.mark_code(FLASH_END - 4, 100);
+    m.flash_written(FLASH_END - 4, 4);
+    assert_eq!(m.take_changed_granules(), vec![FLASH_END - G]);
+}
+
+#[test]
+fn a_flash_notification_off_either_end_records_only_what_is_in_the_flash() {
+    let mut m = MemoryMap::new();
+    m.mark_code(FLASH_BASE, 1);
+    m.mark_code(FLASH_END - 1, 1);
+    for (addr, len) in [
+        (0, 4),
+        (FLASH_BASE - 4, 4),
+        (FLASH_END, 4),
+        (u32::MAX - 1, 4),
+        (FLASH_BASE, 0),
+    ] {
+        m.flash_written(addr, len);
+    }
+    assert_eq!(m.generation(), 0);
+    m.flash_written(FLASH_BASE - 2, 4);
+    m.flash_written(FLASH_END - 2, 4);
+    assert_eq!(m.take_changed_granules(), vec![FLASH_BASE, FLASH_END - G]);
+    assert_eq!(m.take_unmapped(), []);
+}
+
+#[test]
+fn marking_the_flash_maps_nothing_there() {
+    let regions = |m: &MemoryMap| -> Vec<(u32, usize)> {
+        m.ram_regions()
+            .map(|(base, data)| (base, data.len()))
+            .collect()
+    };
+    let mut m = MemoryMap::new();
+    let before = regions(&m);
+    m.mark_code(FLASH_BASE, FLASH_SIZE as u32);
+    m.write32(FLASH_BASE, 0xFFFF_FFFF);
+    assert_eq!(m.read32(FLASH_BASE), 0);
+    // The two accesses above, and nothing for the marking.
+    assert_eq!(m.take_unmapped().len(), 2);
+    assert_eq!(
+        m.generation(),
+        0,
+        "the map's own writes never reach the flash"
+    );
+    assert_eq!(regions(&m), before);
+    assert!(!m.holds_halfword(FLASH_BASE));
+    m.map_peripheral(FLASH_BASE, 0x100, Box::new(Ticking(Rc::new(Cell::new(0)))))
+        .unwrap();
+}
+
+#[test]
+fn a_ram_change_and_a_flash_change_are_both_listed_by_one_take() {
+    let ram = region("AXI SRAM").base;
+    let mut m = MemoryMap::new();
+    m.mark_code(ram, 1);
+    m.mark_code(FLASH_BASE, 1);
+    m.write8(ram, 1);
+    m.flash_written(FLASH_BASE, 1);
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.take_changed_granules(), vec![ram, FLASH_BASE]);
 }

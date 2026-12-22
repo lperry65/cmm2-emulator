@@ -68,8 +68,12 @@ impl ExecutionStrategy for Shared {
 
 /// The interpreter's machine and the real strategy's, built from the same firmware under
 /// `config`, and the strategy to read its counters from.
-fn real_machines(firmware: &Firmware, config: Config) -> (Lockstep<Shared>, Rc<RefCell<Jit>>) {
-    let jit = Rc::new(RefCell::new(Jit::new()));
+fn real_machines(
+    firmware: &Firmware,
+    config: Config,
+    jit: Jit,
+) -> (Lockstep<Shared>, Rc<RefCell<Jit>>) {
+    let jit = Rc::new(RefCell::new(jit));
     let pair = Lockstep::new(
         machine(firmware),
         machine(firmware),
@@ -85,9 +89,10 @@ fn run_real(
     label: &str,
     firmware: &Firmware,
     config: Config,
+    jit: Jit,
     instructions: u64,
 ) -> (Report, Counters) {
-    let (mut pair, jit) = real_machines(firmware, config);
+    let (mut pair, jit) = real_machines(firmware, config, jit);
     let started = Instant::now();
     let report = pair.run(instructions).expect("no difference");
     let host_time = started.elapsed();
@@ -305,6 +310,10 @@ const FIFTY_MILLION: Config = Config {
     ram_every: 100_000,
 };
 
+/// The pool of the 50-million runs. At the usual size such a run rotates a handful of times at
+/// most; at this one it rotates often enough to exercise rotation on the real firmware.
+const SMALL_POOL: usize = 256 * 1024;
+
 #[test]
 #[ignore = "needs the real firmware: CMM2_FIRMWARE=<path> cargo test --release -- --ignored"]
 fn real_firmware_b5_under_the_jit_agrees_for_fifty_million_instructions() {
@@ -312,6 +321,7 @@ fn real_firmware_b5_under_the_jit_agrees_for_fifty_million_instructions() {
         "b5 under the JIT, block 32, RAM every 100,000 blocks",
         &firmware(),
         FIFTY_MILLION,
+        Jit::with_pool_bytes(SMALL_POOL),
         50_000_000,
     );
     // A boot that runs 50 million instructions rotates the pool and flushes the cache many
@@ -329,6 +339,7 @@ fn real_firmware_rc6_under_the_jit_agrees_for_fifty_million_instructions() {
         "RC6 under the JIT, block 32, RAM every 100,000 blocks",
         &firmware_rc6(),
         FIFTY_MILLION,
+        Jit::with_pool_bytes(SMALL_POOL),
         50_000_000,
     );
     if cmm2_jit::available() {
@@ -347,6 +358,7 @@ fn real_firmware_b5_under_the_jit_agrees_at_every_block_of_32_with_ram_compared_
             block: 32,
             ram_every: 1,
         },
+        Jit::new(),
         EVERY_BLOCK_INSTRUCTIONS,
     );
 }
@@ -364,6 +376,7 @@ fn real_firmware_b5_under_the_jit_agrees_at_every_instruction_with_ram_compared_
             block: 1,
             ram_every: 1,
         },
+        Jit::new(),
         EVERY_BLOCK_INSTRUCTIONS,
     );
 }
@@ -378,6 +391,7 @@ fn real_firmware_rc6_under_the_jit_agrees_at_every_block_of_32_with_ram_compared
             block: 32,
             ram_every: 1,
         },
+        Jit::new(),
         EVERY_BLOCK_INSTRUCTIONS,
     );
 }
@@ -390,7 +404,7 @@ fn real_firmware_rc6_under_the_jit_agrees_at_every_block_of_32_with_ram_compared
 fn a_planted_ram_byte_is_named_at_once_and_later_with_the_throttle_under_the_jit() {
     let firmware = firmware();
     let plant = |block: u64, ram_every: u64| -> (u64, u64) {
-        let (mut pair, jit) = real_machines(&firmware, Config { block, ram_every });
+        let (mut pair, jit) = real_machines(&firmware, Config { block, ram_every }, Jit::new());
         pair.mutate_after_blocks(5, Mutation::Ram { addr: RAM_BYTE });
         let difference = pair.run(1_000).unwrap_err();
         assert!(
@@ -451,7 +465,7 @@ fn run_to_prompt(label: &str, firmware: &Firmware) {
         block: 32,
         ram_every: TO_PROMPT_RAM_EVERY,
     };
-    let (mut pair, jit) = real_machines(firmware, config);
+    let (mut pair, jit) = real_machines(firmware, config, Jit::new());
     let consoles = [
         pair.interpreter().memory().console(),
         pair.jit().memory().console(),
@@ -495,13 +509,13 @@ fn run_to_prompt(label: &str, firmware: &Firmware) {
         "{counters:?}"
     );
     if cmm2_jit::available() {
-        // The boot writes its settings to the flash, which drops the whole cache, and writes
-        // over RAM that blocks were built from, which drops those. A rotation of the pool drops
-        // the whole cache too, once, so only the flushes over the rotations are the flash's. A
-        // refusal of memory would flush once as well, and must not have happened.
+        // Only a rotation of the pool drops the whole cache here, once each: the boot writes its
+        // settings to flash granules that hold no code, and a refusal of memory would flush once
+        // as well, and must not have happened. The written granules that drop blocks are
+        // satisfied by the RAM alone.
         assert_eq!(counters.steps_stub, 0, "{counters:?}");
-        assert!(
-            counters.cache_flushes > counters.pool_rotations,
+        assert_eq!(
+            counters.cache_flushes, counters.pool_rotations,
             "{counters:?}"
         );
         assert!(counters.granule_changes > 0, "{counters:?}");

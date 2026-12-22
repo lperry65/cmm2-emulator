@@ -2,7 +2,8 @@
 //!
 //! The flash and the DTCM RAM are not here: the CPU core keeps them for speed, so reads and
 //! writes to those windows are unmapped as far as this map is concerned. The flash base is
-//! `FLASH_BASE`, in the firmware module.
+//! `FLASH_BASE`, in the firmware module. The map does keep the marks of the flash (see `Marks`),
+//! and the core tells it of each write there.
 
 use std::cell::Cell;
 use std::fmt;
@@ -12,6 +13,7 @@ use crate::clock::Clock;
 use crate::console::Console;
 use crate::display::{Display, Frame, FrameError};
 use crate::ds3231::Ds3231Slot;
+use crate::firmware::{FLASH_BASE, FLASH_SIZE};
 use crate::flash_ops::FlashOps;
 use crate::peripheral::{Peripheral, PeripheralAccess, RegisterStub, ResetCause};
 use crate::rtc::Rtc;
@@ -116,13 +118,70 @@ impl std::error::Error for MemoryError {}
 struct Region {
     base: u32,
     data: Box<[u8]>,
-    /// One per granule of `data`: set while a cached block is built from bytes in it.
-    marks: Box<[bool]>,
+    marks: Marks,
 }
 
 /// The granule size as an offset shift.
 const GRANULE_SHIFT: u32 = GRANULE_BYTES.trailing_zeros();
 const _: () = assert!(GRANULE_BYTES.is_power_of_two());
+
+/// One flag for each granule of a span of memory: set while a cached block is built from bytes
+/// in it. The offsets it is given are into that span, and the bytes they name lie in it.
+struct Marks(Box<[bool]>);
+
+impl Marks {
+    fn new(size: usize) -> Marks {
+        Marks(vec![false; size.div_ceil(GRANULE_BYTES as usize)].into_boxed_slice())
+    }
+
+    /// The granules that hold the `len` bytes, at least one, at `offset`.
+    #[inline]
+    fn granules(offset: usize, len: usize) -> std::ops::RangeInclusive<usize> {
+        offset >> GRANULE_SHIFT..=(offset + len - 1) >> GRANULE_SHIFT
+    }
+
+    fn mark(&mut self, offset: usize, len: usize) {
+        self.0[Marks::granules(offset, len)].fill(true);
+    }
+
+    /// The mark test of a write: each marked granule it touches is unmarked, listed by its base
+    /// address in `changed` and counted in `generation`. `base` is the span's address.
+    #[inline]
+    fn written(
+        &mut self,
+        base: u32,
+        offset: usize,
+        len: usize,
+        changed: &mut Vec<u32>,
+        generation: &mut u64,
+    ) {
+        for granule in Marks::granules(offset, len) {
+            if self.0[granule] {
+                self.0[granule] = false;
+                record_change(
+                    base + ((granule as u32) << GRANULE_SHIFT),
+                    changed,
+                    generation,
+                );
+            }
+        }
+    }
+}
+
+#[cold]
+fn record_change(granule: u32, changed: &mut Vec<u32>, generation: &mut u64) {
+    changed.push(granule);
+    *generation += 1;
+}
+
+/// The part of the `len` bytes at `addr` that lies in the `size` bytes at `base`, as an offset
+/// into those and a length of at least one.
+fn overlap(addr: u32, len: u32, base: u32, size: usize) -> Option<(usize, usize)> {
+    let base = u64::from(base);
+    let start = u64::from(addr).max(base);
+    let end = (u64::from(addr) + u64::from(len)).min(base + size as u64);
+    (start < end).then(|| ((start - base) as usize, (end - start) as usize))
+}
 
 struct Window {
     base: u32,
@@ -140,11 +199,12 @@ pub struct MemoryMap {
     trace: Option<Trace>,
     unmapped: Vec<UnmappedAccess>,
     dropped: u64,
+    /// The marks of the flash window, whose bytes are the core's.
+    flash_marks: Marks,
     /// Moves each time a write touches a marked granule, so a translated block's cache can tell
     /// with one comparison that bytes it was built from may have changed. A write to an unmarked
-    /// granule, to a device or to nothing leaves it. The flash is the core's own window and the
-    /// map never sees a store to it, so the core counts those itself; the DTCM is the core's
-    /// too, and no block is cached from it.
+    /// granule, to a device or to nothing leaves it. The DTCM is the core's own window too, and
+    /// no block is cached from it.
     generation: u64,
     /// The granules (by base address) whose mark a write cleared, since the last take. A
     /// cleared mark is listed once, so the list is bounded by the number of granules as long as
@@ -174,7 +234,7 @@ impl MemoryMap {
             .map(|spec| Region {
                 base: spec.base,
                 data: vec![0; spec.size].into_boxed_slice(),
-                marks: vec![false; spec.size.div_ceil(GRANULE_BYTES as usize)].into_boxed_slice(),
+                marks: Marks::new(spec.size),
             })
             .collect();
         let clock = Clock::new();
@@ -185,6 +245,7 @@ impl MemoryMap {
             trace: None,
             unmapped: Vec::new(),
             dropped: 0,
+            flash_marks: Marks::new(FLASH_SIZE),
             generation: 0,
             changed: Vec::new(),
             pc: Rc::new(Cell::new(0)),
@@ -405,18 +466,32 @@ impl MemoryMap {
         self.generation
     }
 
-    /// Marks every RAM granule that holds one of the `len` bytes at `addr`: a cached block is
-    /// built from them. The next write to such a granule clears its mark, lists it and moves
-    /// the change counter. Bytes that are not in a RAM region are left alone. No write may come
+    /// Marks every granule of RAM or flash that holds one of the `len` bytes at `addr`: a cached
+    /// block is built from them. The next write to such a granule clears its mark, lists it and
+    /// moves the change counter. Bytes that are in neither are left alone. No write may come
     /// between reading the bytes and marking them: it would find no mark and go unrecorded.
     pub fn mark_code(&mut self, addr: u32, len: u32) {
-        let mut at = u64::from(addr) & !u64::from(GRANULE_BYTES - 1);
-        let end = u64::from(addr) + u64::from(len);
-        while len > 0 && at < end {
-            if let Some((region, offset)) = u32::try_from(at).ok().and_then(|a| self.locate(a)) {
-                self.regions[region].marks[offset >> GRANULE_SHIFT] = true;
+        for region in &mut self.regions {
+            if let Some((offset, n)) = overlap(addr, len, region.base, region.data.len()) {
+                region.marks.mark(offset, n);
             }
-            at += u64::from(GRANULE_BYTES);
+        }
+        if let Some((offset, n)) = overlap(addr, len, FLASH_BASE, FLASH_SIZE) {
+            self.flash_marks.mark(offset, n);
+        }
+    }
+
+    /// The mark test of a write of `len` bytes at `addr` that the core made to its flash. Bytes
+    /// outside the flash window are left alone.
+    pub(crate) fn flash_written(&mut self, addr: u32, len: u32) {
+        if let Some((offset, n)) = overlap(addr, len, FLASH_BASE, FLASH_SIZE) {
+            self.flash_marks.written(
+                FLASH_BASE,
+                offset,
+                n,
+                &mut self.changed,
+                &mut self.generation,
+            );
         }
     }
 
@@ -432,22 +507,14 @@ impl MemoryMap {
     /// write that lands in RAM comes through here.
     #[inline]
     fn written(&mut self, region: usize, offset: usize, len: usize) {
-        let first = offset >> GRANULE_SHIFT;
-        let last = (offset + len - 1) >> GRANULE_SHIFT;
-        for granule in first..=last {
-            if self.regions[region].marks[granule] {
-                self.record_change(region, granule);
-            }
-        }
-    }
-
-    #[cold]
-    fn record_change(&mut self, region: usize, granule: usize) {
         let region = &mut self.regions[region];
-        region.marks[granule] = false;
-        self.changed
-            .push(region.base + ((granule as u32) << GRANULE_SHIFT));
-        self.generation += 1;
+        region.marks.written(
+            region.base,
+            offset,
+            len,
+            &mut self.changed,
+            &mut self.generation,
+        );
     }
 
     /// The region holding `addr` and the offset into it.
