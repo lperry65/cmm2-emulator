@@ -196,8 +196,8 @@ native SSE2 floating point with Arm's exact results is part of milestone 4. I ha
 seam and the comparison harness: the interpreter and a JIT strategy run the same firmware in
 lockstep and are compared. I have built M1 too: `cmm2-jit`'s `Jit` strategy translates the
 data-processing instructions and the branches, checks at every block entry that nothing timed or
-interrupt-driven can fire inside the block, keeps a cache of blocks that it drops when memory
-changes, and hands every other instruction back to the interpreter. The first 50 million boot
+interrupt-driven can fire inside the block, keeps a cache of blocks that it drops when their
+bytes change, and hands every other instruction back to the interpreter. The first 50 million boot
 instructions of 7.00.00b5 and of 7.00.00RC6 run under it with no difference from the
 interpreter, and about 63 and 65% of them run natively. M1 makes no claim about speed, and the
 emulator itself still runs the interpreter. Loads and stores, memory and device access, time and

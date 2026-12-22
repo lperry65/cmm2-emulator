@@ -426,8 +426,21 @@ impl Setup {
     /// Code in AXI SRAM, reached from flash by `ldr r0,[pc,#4]; bx r0`: the reset vector must
     /// point into the image.
     fn ram(code: &[u16]) -> Setup {
+        Setup::ram_at(code, 0)
+    }
+
+    /// The same, entering the code `offset` bytes in.
+    fn ram_at(code: &[u16], offset: u32) -> Setup {
+        let entry = (AXI + offset) | 1;
         Setup {
-            flash: vec![0x4801, 0x4700, 0xE7FE, 0x0000, 0x0001, 0x2400],
+            flash: vec![
+                0x4801,
+                0x4700,
+                0xE7FE,
+                0x0000,
+                entry as u16,
+                (entry >> 16) as u16,
+            ],
             ram: code.to_vec(),
             ..Setup::default()
         }
@@ -619,11 +632,13 @@ fn a_program_that_hands_back_and_resumes_agrees_with_the_interpreter() {
     pair.run(300);
     assert_eq!(pair.reg(4), 20);
     let counters = pair.counters();
-    // One store in each of the twenty turns, each of them the interpreter's, and each moving the
-    // generation, so each turn builds its blocks again.
+    // One store in each of the twenty turns, each of them the interpreter's, to AXI SRAM, where
+    // no block was built from: the blocks are built once and kept.
     if cmm2_jit::available() {
         assert_eq!(counters.steps_uncovered, 20, "{counters:?}");
-        assert!(counters.cache_flushes >= 19, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
+        assert_eq!(counters.blocks_dropped, 0, "{counters:?}");
+        assert!(counters.translations <= 12, "{counters:?}");
         assert!(counters.native_blocks >= 40, "{counters:?}");
         assert_eq!(counters.guard.total(), 0, "{counters:?}");
     }
@@ -695,7 +710,10 @@ fn code_that_patches_itself_in_axi_sram_is_translated_again() {
     // Five turns of one, then seven of three: a block kept across the patch would add one.
     assert_eq!(pair.reg(0), 26);
     if cmm2_jit::available() {
-        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+        let counters = pair.counters();
+        assert!(counters.granule_changes >= 1, "{counters:?}");
+        assert!(counters.blocks_dropped >= 1, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
     }
 }
 
@@ -1003,7 +1021,7 @@ fn a_region_rewritten_through_the_map_load_runs_as_the_new_code() {
     pair.run(20);
     // r0 starts as the address the prelude branched to.
     assert_eq!(pair.reg(0) - (AXI | 1), 9);
-    let flushes = pair.counters().cache_flushes;
+    let changes = pair.counters().granule_changes;
     let bytes: Vec<u8> = [0x3005u16, 0xE7FD]
         .iter()
         .flat_map(|half| half.to_le_bytes())
@@ -1016,10 +1034,11 @@ fn a_region_rewritten_through_the_map_load_runs_as_the_new_code() {
     assert_eq!(pair.reg(0) - (AXI | 1), 59);
     if cmm2_jit::available() {
         assert!(
-            pair.counters().cache_flushes > flushes,
+            pair.counters().granule_changes > changes,
             "{:?}",
             pair.counters()
         );
+        assert_eq!(pair.counters().cache_flushes, 0);
     }
 }
 
@@ -1086,8 +1105,8 @@ fn store_loop_turns(instructions: u64) -> u64 {
     instructions.saturating_sub(3).div_ceil(11)
 }
 
-/// Runs the store loop, which writes to AXI SRAM three times a turn, so that every turn moves
-/// the generation three times and builds its blocks again each time. Returns the counters.
+/// Runs the store loop, which writes to AXI SRAM three times a turn. No block is built from
+/// what it writes, so its blocks are built once. Returns the counters.
 fn run_store_loop(instructions: u64, config: Config) -> (cmm2_core::oracle::Report, Counters) {
     let mut pair = Pair::configured(&Setup::flash(&programs::STORE_LOOP), config, Jit::new());
     let report = pair.run(instructions);
@@ -1096,11 +1115,11 @@ fn run_store_loop(instructions: u64, config: Config) -> (cmm2_core::oracle::Repo
     assert_eq!(pair.reg(5), AXI);
     let counters = pair.counters();
     if cmm2_jit::available() {
-        // Three stores a turn, each stepped by the interpreter and each moving the generation.
+        // Three stores a turn, each stepped by the interpreter.
         assert!(counters.steps_uncovered + 3 >= 3 * turns, "{counters:?}");
-        assert!(counters.cache_flushes + 4 >= 3 * turns, "{counters:?}");
-        // Four blocks a turn, built again after every flush.
-        assert!(counters.translations + 8 >= 4 * turns, "{counters:?}");
+        assert_eq!(counters.cache_flushes, 0, "{counters:?}");
+        assert_eq!(counters.blocks_dropped, 0, "{counters:?}");
+        assert!(counters.translations <= 12, "{counters:?}");
         assert_eq!(counters.guard.total(), 0, "{counters:?}");
     }
     (report, counters)
@@ -1133,26 +1152,27 @@ fn the_turn_count_of_the_store_loop_is_what_the_interpreter_reads_from_the_count
 }
 
 #[test]
-fn a_loop_that_stores_in_every_turn_builds_its_blocks_again_each_time_and_agrees() {
-    let (report, counters) = run_store_loop(
-        20_000,
-        Config {
-            block: 32,
-            ram_every: 64,
-        },
-    );
-    assert_eq!(report.instructions, 20_000);
+fn a_loop_in_flash_that_stores_in_every_turn_keeps_its_blocks() {
+    let run = |instructions| {
+        run_store_loop(
+            instructions,
+            Config {
+                block: 32,
+                ram_every: 64,
+            },
+        )
+        .1
+    };
+    let (short, long) = (run(2_000), run(20_000));
     if cmm2_jit::available() {
-        // The twenty thousand instructions are 1,818 turns, so the loop builds at least 7,272
-        // blocks (four a turn; a run measured 7,667). Every build takes at least one fresh 4 KiB
-        // page of a pool of 1,024 pages, so the pool rotates.
-        assert!(counters.pool_rotations > 0, "{counters:?}");
+        assert!(long.native_blocks > 5 * short.native_blocks, "{long:?}");
+        assert_eq!(long.translations, short.translations, "{long:?}");
+        assert_eq!(long.pool_rotations, 0, "{long:?}");
     }
 }
 
-// A measurement, not a check: the same loop for twenty million instructions, which is where a
-// pool that takes whole pages for every build shows what it costs. It runs for about 45 to 47 s
-// in a release build and needs no firmware.
+// A measurement, not a check: the same loop for twenty million instructions. It needs no
+// firmware.
 #[test]
 #[ignore = "a measurement: cargo test -p cmm2-jit --release --test lockstep -- --ignored"]
 fn a_loop_that_stores_in_every_turn_for_twenty_million_instructions_costs_this_much_pool_time() {
@@ -1190,5 +1210,394 @@ fn a_loop_that_stores_in_every_turn_for_twenty_million_instructions_costs_this_m
         per(counters.pool_time),
         counters.emit_time.as_secs_f64(),
         per(counters.emit_time),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Only the blocks built from written bytes are dropped.
+// ---------------------------------------------------------------------------------------------
+
+/// The `b.n` at offset `at` to offset `target`.
+fn branch(at: u32, target: u32) -> u16 {
+    let offset = (target as i32 - (at as i32 + 4)) >> 1;
+    0xE000 | (offset & 0x7FF) as u16
+}
+
+/// Code for AXI SRAM with each run of halfwords at its offset, and `udf` in between.
+fn sparse(parts: &[(u32, &[u16])]) -> Vec<u16> {
+    let mut code = Vec::new();
+    for &(offset, halves) in parts {
+        let at = offset as usize / 2;
+        code.resize(code.len().max(at + halves.len()), 0xDE00);
+        code[at..at + halves.len()].copy_from_slice(halves);
+    }
+    code
+}
+
+/// Writes `halves` at `offset` in AXI SRAM of both machines, between two runs.
+fn patch(pair: &mut Pair, offset: u32, halves: &[u16]) {
+    let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
+    for cpu in [pair.lockstep.interpreter(), pair.lockstep.jit()] {
+        cpu.memory().load(AXI + offset, &bytes).unwrap();
+    }
+}
+
+/// The counters that say what was thrown away and built: granule changes, blocks dropped,
+/// whole flushes and translations.
+fn drops(counters: Counters) -> [u64; 4] {
+    [
+        counters.granule_changes,
+        counters.blocks_dropped,
+        counters.cache_flushes,
+        counters.translations,
+    ]
+}
+
+/// How much each of `drops` grew from `before`.
+fn since(pair: &Pair, before: [u64; 4]) -> [u64; 4] {
+    let now = drops(pair.counters());
+    std::array::from_fn(|i| now[i] - before[i])
+}
+
+#[test]
+fn a_loop_in_ram_that_stores_to_another_granule_keeps_its_blocks() {
+    let mut pair = Pair::new(&Setup::ram(&programs::AXI_STORE), 32);
+    pair.run(2 + 3 + 5 * 20);
+    let before = drops(pair.counters());
+    pair.run(5 * 200);
+    assert_eq!(pair.reg(0), 220);
+    if cmm2_jit::available() {
+        assert_eq!(since(&pair, before), [0, 0, 0, 0], "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn a_loop_in_ram_that_stores_into_its_own_granule_builds_its_blocks_again() {
+    let mut code = programs::AXI_STORE;
+    // The counter goes 0x40 bytes in, past the code and in its granule.
+    code[10] = 0x0040;
+    let mut pair = Pair::new(&Setup::ram(&code), 32);
+    pair.run(2 + 3 + 5 * 20);
+    let before = drops(pair.counters());
+    pair.run(5 * 200);
+    assert_eq!(pair.reg(0), 220);
+    if cmm2_jit::available() {
+        let [changes, dropped, flushes, translations] = since(&pair, before);
+        assert!(changes >= 199, "{:?}", pair.counters());
+        assert!(dropped >= 199, "{:?}", pair.counters());
+        assert_eq!(flushes, 0, "{:?}", pair.counters());
+        assert!(translations >= 199, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn a_block_over_a_granule_boundary_is_built_again_when_either_half_is_patched() {
+    // Four adds to r1 from 0xFC, so that two are on each side of 0x100, and a branch back.
+    let code = sparse(&[(0xFC, &[0x3101, 0x3102, 0x3103, 0x3104, branch(0x104, 0xFC)])]);
+    let mut pair = Pair::new(&Setup::ram_at(&code, 0xFC), 32);
+    pair.run(2 + 50);
+    assert_eq!(pair.reg(1), 100);
+    for (offset, half, expected) in [(0xFE, 0x310A, 280), (0x102, 0x3114, 620)] {
+        let before = drops(pair.counters());
+        patch(&mut pair, offset, &[half]);
+        pair.run(50);
+        assert_eq!(pair.reg(1), expected, "patched at {offset:#x}");
+        if cmm2_jit::available() {
+            let [changes, dropped, flushes, translations] = since(&pair, before);
+            assert_eq!([changes, flushes], [1, 0], "patched at {offset:#x}");
+            assert!(dropped >= 1 && translations >= 1, "patched at {offset:#x}");
+        }
+    }
+}
+
+#[test]
+fn a_blocks_last_instruction_alone_in_the_next_granule_is_seen_when_patched() {
+    // Two adds to r1 end a granule and the branch back to them starts the next one. The other
+    // loop, at 0x40, is where the patched branch goes.
+    let code = sparse(&[
+        (0x40, &[0x3201, branch(0x42, 0x40)]),
+        (0xFC, &[0x3101, 0x3102, branch(0x100, 0xFC)]),
+    ]);
+    let setup = Setup::ram_at(&code, 0xFC);
+    // The block's shape: three instructions, of which only the last is past the boundary.
+    let (mut cpu, _) = setup.machine(&setup.firmware());
+    assert_eq!(cpu.run(2), Stop::InstructionLimit);
+    let plan = cpu.plan_block(3);
+    let addresses: Vec<u32> = plan.code.iter().map(|&(address, _)| address).collect();
+    assert_eq!(addresses, [AXI + 0xFC, AXI + 0xFE, AXI + 0x100]);
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(2);
+    let native = pair.counters().native_instructions;
+    pair.run(30);
+    assert_eq!(pair.reg(1), 30);
+    if cmm2_jit::available() {
+        assert_eq!(pair.counters().native_instructions, native + 30);
+    }
+    let before = drops(pair.counters());
+    patch(&mut pair, 0x100, &[branch(0x100, 0x40)]);
+    pair.run(30);
+    assert_eq!(pair.reg(1), 33);
+    if cmm2_jit::available() {
+        let [changes, dropped, flushes, _] = since(&pair, before);
+        assert_eq!(changes, 1);
+        assert!(dropped >= 1);
+        assert_eq!(flushes, 0);
+    }
+}
+
+#[test]
+fn a_32_bit_instruction_over_a_granule_boundary_is_built_again_when_either_half_is_patched() {
+    // movw r1,#5 with a halfword on each side of 0x100; adds r2,r2,r1; a branch back.
+    let code = sparse(&[(0xFE, &[0xF240, 0x0105, 0x1852, branch(0x104, 0xFE)])]);
+    let mut pair = Pair::new(&Setup::ram_at(&code, 0xFE), 32);
+    pair.run(2 + 30);
+    assert_eq!(pair.reg(1), 5);
+    // The second half: movw r1,#7. Then the first: movw r1,#0x1007.
+    for (offset, half, expected) in [(0x100, 0x0107, 7), (0xFE, 0xF241, 0x1007)] {
+        let before = drops(pair.counters());
+        patch(&mut pair, offset, &[half]);
+        pair.run(30);
+        assert_eq!(pair.reg(1), expected, "patched at {offset:#x}");
+        if cmm2_jit::available() {
+            let [changes, dropped, flushes, translations] = since(&pair, before);
+            assert_eq!(
+                [changes, dropped, flushes],
+                [1, 1, 0],
+                "patched at {offset:#x}"
+            );
+            assert!(translations >= 1, "patched at {offset:#x}");
+        }
+    }
+}
+
+#[test]
+fn an_interpreted_32_bit_instruction_patched_in_its_second_half_is_translated() {
+    // mov.w r1,sp, which names SP and so is the interpreter's, with a halfword on each side of
+    // 0x100; adds r2,#1; a branch back.
+    let code = sparse(&[(0xFE, &[0xEA4F, 0x010D, 0x3201, branch(0x104, 0xFE)])]);
+    let mut pair = Pair::new(&Setup::ram_at(&code, 0xFE), 32);
+    pair.run(2);
+    let steps = pair.counters().steps_uncovered;
+    pair.run(30);
+    assert_eq!(pair.reg(1), SP);
+    if cmm2_jit::available() {
+        assert_eq!(pair.counters().steps_uncovered, steps + 10);
+    }
+    // Only the second half changes: mov.w r1,r2, which runs natively.
+    let steps = pair.counters().steps_uncovered;
+    let before = drops(pair.counters());
+    patch(&mut pair, 0x100, &[0x0102]);
+    pair.run(30);
+    assert_eq!(pair.reg(1), pair.reg(2) - 1);
+    if cmm2_jit::available() {
+        assert_eq!(
+            pair.counters().steps_uncovered,
+            steps,
+            "{:?}",
+            pair.counters()
+        );
+        let [changes, _, flushes, translations] = since(&pair, before);
+        assert_eq!([changes, flushes], [1, 0]);
+        assert!(translations >= 1);
+    }
+}
+
+#[test]
+fn a_patch_between_the_interpreters_instruction_and_a_translated_one_is_seen_each_way() {
+    // At 0x1FE, alone in the second granule, `muls r0,r1,r0`, which the interpreter runs.
+    let code = sparse(&[
+        (0, &[0x3101, branch(2, 0x1FE)]),
+        (0x1FE, &[0x4348, branch(0x200, 0)]),
+    ]);
+    let mut pair = Pair::new(&Setup::ram(&code), 32);
+    pair.run(2 + 40);
+    // `adds r0,#1` takes its place and runs natively, ten turns with no step.
+    let steps = pair.counters().steps_uncovered;
+    let before = drops(pair.counters());
+    patch(&mut pair, 0x1FE, &[0x3001]);
+    pair.run(40);
+    if cmm2_jit::available() {
+        assert_eq!(
+            pair.counters().steps_uncovered,
+            steps,
+            "{:?}",
+            pair.counters()
+        );
+        assert_eq!(since(&pair, before), [1, 1, 0, 1], "{:?}", pair.counters());
+    }
+    // And back: the block built from the add must not run again.
+    let before = drops(pair.counters());
+    patch(&mut pair, 0x1FE, &[0x4348]);
+    pair.run(40);
+    if cmm2_jit::available() {
+        assert_eq!(
+            pair.counters().steps_uncovered,
+            steps + 10,
+            "{:?}",
+            pair.counters()
+        );
+        let [changes, dropped, flushes, _] = since(&pair, before);
+        assert_eq!(
+            [changes, dropped, flushes],
+            [1, 1, 0],
+            "{:?}",
+            pair.counters()
+        );
+    }
+}
+
+#[test]
+fn every_block_in_a_written_granule_is_dropped_and_no_block_outside_it() {
+    // Two blocks in the first granule and one in the second, each leading to the next.
+    let code = sparse(&[
+        (0, &[0x3101, branch(2, 0x10)]),
+        (0x10, &[0x3201, branch(0x12, 0x100)]),
+        (0x100, &[0x3301, branch(0x102, 0)]),
+    ]);
+    let mut pair = Pair::new(&Setup::ram(&code), 32);
+    // Five turns and two blocks more, so the next block is the one in the second granule.
+    pair.run(2 + 5 * 6 + 4);
+    let before = drops(pair.counters());
+    patch(&mut pair, 0x10, &[0x3205]);
+    pair.run(1);
+    if cmm2_jit::available() {
+        let jit = pair.jit.borrow();
+        assert!(!jit.cached(AXI));
+        assert!(!jit.cached(AXI + 0x10));
+        assert!(jit.cached(AXI + 0x100));
+        drop(jit);
+        assert_eq!(since(&pair, before), [1, 2, 0, 0], "{:?}", pair.counters());
+    }
+    pair.run(1 + 6);
+    assert_eq!(pair.reg(2), 6 + 5);
+}
+
+#[test]
+fn a_flash_subroutine_rewritten_with_plain_stores_runs_as_the_new_code() {
+    let mut setup = Setup::flash(&programs::FLASH_PATCH);
+    setup.far = programs::FLASH_SUBROUTINE.to_vec();
+    let mut pair = Pair::new(&setup, 32);
+    pair.run(20);
+    assert_eq!(pair.reg(6), 7 + 9);
+    if cmm2_jit::available() {
+        assert!(pair.counters().cache_flushes >= 1, "{:?}", pair.counters());
+        assert!(pair.counters().native_blocks >= 4, "{:?}", pair.counters());
+    }
+}
+
+#[test]
+fn patches_to_code_in_ram_are_seen_while_a_small_pool_rotates() {
+    let mut pair = Pair::with(
+        &Setup::ram(&programs::CHAIN),
+        32,
+        Jit::with_pool_bytes(16 * 1024),
+    );
+    pair.run(2 + 100);
+    for (turn, offset) in [0x28u32, 0x9C, 0x00, 0x4C].into_iter().enumerate() {
+        patch(&mut pair, offset, &[0x3002 + turn as u16]);
+        pair.run(100 + 7 * turn as u64);
+    }
+    if cmm2_jit::available() {
+        let counters = pair.counters();
+        assert!(counters.pool_rotations > 10, "{counters:?}");
+        assert_eq!(counters.granule_changes, 4, "{counters:?}");
+    }
+}
+
+// A measurement, not a check: what a loop costs when it stores into the granule that holds its
+// own code, so that its two blocks are built again in every turn. It needs no firmware.
+#[test]
+#[ignore = "a measurement: cargo test -p cmm2-jit --release --test lockstep -- --ignored"]
+fn a_loop_that_stores_into_its_own_granule_for_two_million_instructions_costs_this_much() {
+    let mut code = programs::AXI_STORE;
+    code[10] = 0x0040;
+    let mut pair = Pair::configured(
+        &Setup::ram(&code),
+        Config {
+            block: 32,
+            ram_every: 100_000,
+        },
+        Jit::new(),
+    );
+    let started = std::time::Instant::now();
+    let report = pair.run(2_000_000);
+    let host_time = started.elapsed();
+    let counters = pair.counters();
+    let per = |time: std::time::Duration| time.as_secs_f64() * 1e6 / counters.translations as f64;
+    println!(
+        "own-granule loop: {} instructions, {:.1} s of host time; native {} instructions \
+         ({:.1}%); {} translations, {} granule changes, {} blocks dropped, {} cache flushes, {} \
+         pool rotations; pool time {:.3} s ({:.2} us a translation), emit time {:.3} s ({:.2} us \
+         a translation)",
+        report.instructions,
+        host_time.as_secs_f64(),
+        counters.native_instructions,
+        100.0 * counters.native_instructions as f64 / report.instructions as f64,
+        counters.translations,
+        counters.granule_changes,
+        counters.blocks_dropped,
+        counters.cache_flushes,
+        counters.pool_rotations,
+        counters.pool_time.as_secs_f64(),
+        per(counters.pool_time),
+        counters.emit_time.as_secs_f64(),
+        per(counters.emit_time),
+    );
+}
+
+#[test]
+fn a_list_of_written_granules_taken_by_someone_else_is_not_trusted() {
+    let code = sparse(&[(0, &[0x3101, branch(2, 0)])]);
+    let mut pair = Pair::new(&Setup::ram(&code), 32);
+    pair.run(2 + 20);
+    patch(&mut pair, 0, &[0x3105]);
+    // Another reader of the same memory takes the list before the strategy does.
+    pair.lockstep.jit().memory().take_changed_granules();
+    pair.run(20);
+    assert_eq!(pair.reg(1), 10 + 50);
+}
+
+#[test]
+fn two_strategies_that_take_turns_on_one_machine_both_see_a_patch() {
+    let code = sparse(&[(0, &[0x3101, branch(2, 0)])]);
+    let setup = Setup::ram(&code);
+    let firmware = setup.firmware();
+    let (mut cpu, _) = setup.machine(&firmware);
+    let (mut first, mut second) = (Jit::new(), Jit::new());
+    assert_eq!(
+        cpu.run_until_with(2 + 20, None, &mut first),
+        Stop::InstructionLimit
+    );
+    let bytes: Vec<u8> = [0x3105u16]
+        .iter()
+        .flat_map(|half| half.to_le_bytes())
+        .collect();
+    cpu.memory().load(AXI, &bytes).unwrap();
+    for jit in [&mut second, &mut first] {
+        assert_eq!(cpu.run_until_with(20, None, jit), Stop::InstructionLimit);
+    }
+    assert_eq!(cpu.reg(1), 10 + 50 + 50);
+}
+
+#[test]
+fn a_strategy_taken_to_a_machine_with_a_smaller_count_of_writes_does_not_panic() {
+    let code = sparse(&[(0, &[0x3101, branch(2, 0)])]);
+    let setup = Setup::ram(&code);
+    let firmware = setup.firmware();
+    let mut jit = Jit::new();
+    let (mut old, _) = setup.machine(&firmware);
+    assert_eq!(
+        old.run_until_with(2 + 20, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    old.memory().load(AXI, &[0x05, 0x31]).unwrap();
+    assert_eq!(
+        old.run_until_with(20, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    let (mut new, _) = setup.machine(&firmware);
+    assert_eq!(
+        new.run_until_with(2 + 20, None, &mut jit),
+        Stop::InstructionLimit
     );
 }

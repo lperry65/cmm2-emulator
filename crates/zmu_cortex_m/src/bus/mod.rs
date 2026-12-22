@@ -778,4 +778,39 @@ mod tests {
         assert_eq!(processor.cfsr & (1 << 15), 1 << 15, "tbh: BFARVALID");
         assert_eq!(processor.bfar, 0x2001_ffff);
     }
+
+    // The count of writes to the flash array: a translated block's cache reads it, since no other
+    // bus sees these writes.
+    #[test]
+    fn test_every_write_to_the_flash_array_is_counted_and_nothing_else_is() {
+        use crate::core::reset::Reset;
+        let mut processor = Processor::new();
+        let mut image = [0; 1024];
+        image[..4].copy_from_slice(&0x2000_1000_u32.to_le_bytes());
+        image[4..8].copy_from_slice(&0x0800_0101_u32.to_le_bytes());
+        processor.flash_memory_at(0x0800_0000, 1024, &image);
+        processor.boot_address = 0x0800_0000;
+        processor.cache_instructions();
+        assert_eq!(processor.code_writes(), 0);
+        processor.write8(0x0800_0000, 1).unwrap();
+        processor.write16(0x0800_0002, 1).unwrap();
+        processor.write32(0x0800_0100, 1).unwrap();
+        assert_eq!(processor.code_writes(), 3);
+        // Reads, writes outside the flash and a write that faults change no flash byte.
+        processor.read32(0x0800_0000).unwrap();
+        processor.write32(0x2000_0000, 1).unwrap();
+        assert!(processor.write32(0x0800_03FE, 1).is_err());
+        assert_eq!(processor.code_writes(), 3);
+        // A reset leaves the count where it was.
+        processor.reset().unwrap();
+        assert_eq!(processor.code_writes(), 3);
+    }
+
+    // The count is taken with no cache of decoded instructions too.
+    #[test]
+    fn test_a_flash_write_is_counted_before_the_instructions_are_cached() {
+        let mut processor = Processor::new();
+        processor.write32(0, 1).unwrap();
+        assert_eq!(processor.code_writes(), 1);
+    }
 }

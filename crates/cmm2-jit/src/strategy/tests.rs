@@ -155,3 +155,89 @@ fn a_pool_that_works_runs_the_same_program_natively() {
     assert!(counters.native_blocks > 20, "{counters:?}");
     assert_eq!(counters.steps_stub, 0, "{counters:?}");
 }
+
+/// Every entry the cache holds is in the index of its granules, and the index holds nothing else.
+fn assert_index_matches_cache(jit: &Jit) {
+    let mut indexed: Vec<(u32, u32)> = jit
+        .index
+        .iter()
+        .flat_map(|(&granule, pcs)| pcs.iter().map(move |&pc| (pc, granule)))
+        .collect();
+    indexed.sort_unstable();
+    let mut cached: Vec<(u32, u32)> = jit
+        .cache
+        .iter()
+        .flat_map(|(&pc, entry)| entry.granules().map(move |granule| (pc, granule)))
+        .collect();
+    cached.sort_unstable();
+    assert_eq!(indexed, cached);
+}
+
+#[test]
+fn the_index_holds_the_cached_entries_and_no_others_after_rotations_and_drops() {
+    let _guard = test_lock();
+    // Twelve blocks in a pool of four pages: it rotates again and again.
+    let jit = lockstep(&chain(12), Jit::with_pool_bytes(4 * 4096), 200);
+    let jit = jit.borrow();
+    assert!(jit.counters().pool_rotations > 1, "{:?}", jit.counters());
+    assert!(!jit.cache.is_empty());
+    assert_index_matches_cache(&jit);
+}
+
+#[test]
+fn a_written_granule_leaves_nothing_of_its_blocks_in_the_index() {
+    let _guard = test_lock();
+    let firmware = firmware(&chain(3));
+    let mut cpu = machine(&firmware);
+    let mut jit = Jit::new();
+    assert_eq!(
+        cpu.run_until_with(30, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert_eq!(jit.cache.len(), 3);
+    assert_index_matches_cache(&jit);
+    cpu.memory().mark_code(0x2400_0000, 2);
+    // A block from AXI SRAM stands in the index for the granule that is then written.
+    let granule = 0x2400_0000;
+    jit.cache
+        .insert(granule, Cached::new(Entry::Interpret, granule, 2));
+    jit.index.entry(granule).or_default().push(granule);
+    cpu.memory().write16(granule, 0);
+    assert_eq!(
+        cpu.run_until_with(1, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    assert!(!jit.cache.contains_key(&granule));
+    assert!(!jit.index.contains_key(&granule));
+    assert_index_matches_cache(&jit);
+}
+
+#[test]
+fn an_entry_over_two_granules_leaves_the_index_when_either_is_written() {
+    let _guard = test_lock();
+    let firmware = firmware(&chain(3));
+    let mut cpu = machine(&firmware);
+    let mut jit = Jit::new();
+    assert_eq!(
+        cpu.run_until_with(30, None, &mut jit),
+        Stop::InstructionLimit
+    );
+    // Four bytes from 0x2400_00FE, two in each of two granules.
+    let (pc, first, second) = (0x2400_00FE, 0x2400_0000, 0x2400_0100);
+    for written in [pc, second] {
+        jit.insert(&mut cpu, pc, 4, Entry::Interpret);
+        assert_eq!(jit.index.get(&first), Some(&vec![pc]));
+        assert_eq!(jit.index.get(&second), Some(&vec![pc]));
+        cpu.memory().write16(written, 0);
+        assert_eq!(
+            cpu.run_until_with(1, None, &mut jit),
+            Stop::InstructionLimit
+        );
+        assert!(!jit.cache.contains_key(&pc), "written at {written:#x}");
+        assert!(!jit.index.contains_key(&first), "written at {written:#x}");
+        assert!(!jit.index.contains_key(&second), "written at {written:#x}");
+        assert_index_matches_cache(&jit);
+        // A whole flush would empty the index too.
+        assert_eq!(jit.counters().cache_flushes, 0);
+    }
+}

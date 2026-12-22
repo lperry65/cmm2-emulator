@@ -895,132 +895,296 @@ fn tick_reaches_windows_and_fallbacks() {
     assert_eq!(ticks.get(), 2);
 }
 
-// The generation counter: the one number a translated block's cache compares to know whether a
-// byte it translated may have changed. It counts every write that reaches the map, on every
-// arm of `write_bytes` and in `load`, whatever the address is.
+// The change counter and the marks: the one number a translated block's cache compares to know
+// whether a byte it was built from may have changed. It moves only when a write touches a
+// marked granule, which is then listed once.
 
-/// The first region's first and last address, and the word that fills it, so a bump is only
-/// ever read next to a byte that really changed.
-fn bump_targets() -> [u32; 2] {
-    let spec = region("AXI SRAM");
-    [spec.base, spec.base + (spec.size as u32 - 4)]
+const G: u32 = GRANULE_BYTES;
+
+fn ticking_map() -> MemoryMap {
+    let mut m = MemoryMap::new();
+    m.map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(Rc::new(Cell::new(0)))))
+        .unwrap();
+    m
+}
+
+/// Writes of 1, 2 and 4 bytes at `addr`.
+fn write_all_sizes(m: &mut MemoryMap, addr: u32) {
+    m.write8(addr, 1);
+    m.write16(addr, 2);
+    m.write32(addr, 3);
+}
+
+/// Every region's first and last granule.
+fn edge_granules() -> Vec<(&'static str, u32, u32, u32)> {
+    REGIONS
+        .iter()
+        .flat_map(|spec| {
+            let end = spec.base + spec.size as u32;
+            [
+                (spec.name, spec.base, end, spec.base),
+                (spec.name, spec.base, end, end - G),
+            ]
+        })
+        .collect()
 }
 
 #[test]
 fn a_new_map_has_the_first_generation() {
-    assert_eq!(MemoryMap::new().generation(), 0);
+    let mut m = MemoryMap::new();
+    assert_eq!(m.generation(), 0);
+    assert_eq!(m.take_changed_granules(), Vec::<u32>::new());
 }
 
 #[test]
-fn every_ram_write_moves_the_generation() {
-    let [first, last] = bump_targets();
+fn a_write_to_an_unmarked_granule_moves_nothing_in_every_region() {
     let mut m = MemoryMap::new();
-    let mut expected = 0;
-    for (addr, value) in [
-        (first, 0xA5u32),
-        (first + 1, 0x5A),
-        (first + 2, 0xBEEF),
-        (last - 1, 0xCAFE),
-        (last, 0xDEAD_BEEF),
-    ] {
-        // All five words lie wholly inside the region, so each takes the fast copy arm —
-        // which asks no alignment.
-        m.write32(addr, value);
-        expected += 1;
-        assert_eq!(m.generation(), expected, "{addr:#010x}");
+    for spec in &REGIONS {
+        let end = spec.base + spec.size as u32;
+        for addr in [spec.base, spec.base + spec.size as u32 / 2, end - 4] {
+            write_all_sizes(&mut m, addr);
+        }
+        assert_eq!(m.generation(), 0, "{}", spec.name);
     }
-    m.write8(first, 1);
-    m.write16(first, 2);
-    assert_eq!(m.generation(), expected + 2);
-    // The byte-by-byte arm, reached when a write runs off the end of a region: a word
-    // starting two bytes before its end. Two bytes land, one unmapped record is logged,
-    // and the entry bump counts the write once, like every other.
-    m.write32(last + 2, 0xFFFF_FFFF);
-    assert_eq!(m.generation(), expected + 3);
-    assert_eq!(m.read8(last + 2), 0xFF);
-    assert_eq!(m.read8(last + 3), 0xFF);
-    assert_eq!(m.take_unmapped().len(), 1);
+    assert_eq!(m.take_changed_granules(), Vec::<u32>::new());
 }
 
 #[test]
-fn a_write_that_lands_nowhere_still_moves_the_generation() {
+fn a_device_write_moves_nothing() {
+    let mut m = ticking_map();
+    write_all_sizes(&mut m, 0x5000_0004);
+    assert_eq!(m.generation(), 0);
+    assert_eq!(m.take_changed_granules(), Vec::<u32>::new());
+}
+
+#[test]
+fn a_write_that_lands_nowhere_moves_nothing() {
     let mut m = MemoryMap::new();
-    // Both words wholly unmapped: no byte of either lands anywhere, and a translated block
-    // cannot have been built from bytes a write here could change. Refusing to count them
-    // would need the counting to be exact; counting them is the rule that cannot go stale.
     m.write32(0x6000_0000, 1);
     m.write32(0x6000_FFFC, 1);
-    assert_eq!(m.generation(), 2);
+    assert_eq!(m.generation(), 0);
     assert_eq!(m.take_unmapped().len(), 2);
 }
 
 #[test]
-fn a_device_write_moves_the_generation_too() {
-    // A device write cannot change code, so this over-invalidation is the safe direction: a
-    // spurious drop costs a re-translation and no correctness.
-    let ticks = Rc::new(Cell::new(0));
+fn a_write_to_a_marked_granule_is_recorded_once_and_the_mark_is_cleared() {
+    let base = region("AXI SRAM").base;
     let mut m = MemoryMap::new();
-    m.map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(ticks.clone())))
-        .unwrap();
-    m.write32(0x5000_0004, 7);
+    m.mark_code(base + 8, 4);
+    m.write32(base + 0x40, 1);
     assert_eq!(m.generation(), 1);
+    // A second write finds no mark, and records nothing.
+    m.write32(base + 8, 2);
+    assert_eq!(m.generation(), 1);
+    assert_eq!(m.take_changed_granules(), vec![base]);
+    assert_eq!(m.take_changed_granules(), Vec::<u32>::new());
+    // Marked again, it is recorded again.
+    m.mark_code(base, 1);
+    m.write8(base, 3);
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.take_changed_granules(), vec![base]);
 }
 
 #[test]
-fn reads_never_move_the_generation() {
-    let [first, _] = bump_targets();
-    let mut m = MemoryMap::new();
-    m.write32(first, 9);
-    let generation = m.generation();
-    assert_eq!(m.read32(first), 9);
-    assert_eq!(m.read16(first + 2), 0);
-    assert_eq!(m.read8(first + 3), 0);
-    assert_eq!(m.read32(0x6000_0000), 0);
-    m.map_peripheral(0x5000_0000, 0x100, Box::new(Ticking(Rc::new(Cell::new(0)))))
-        .unwrap();
-    assert_eq!(m.read32(0x5000_0000), 0);
-    assert_eq!(m.generation(), generation);
+fn the_first_and_last_byte_of_the_first_and_last_granule_of_every_region_are_seen() {
+    for (name, region_base, region_end, granule) in edge_granules() {
+        for addr in [granule, granule + G - 1] {
+            let mut m = MemoryMap::new();
+            m.mark_code(granule, 1);
+            m.write8(addr, 1);
+            assert_eq!(
+                m.take_changed_granules(),
+                vec![granule],
+                "{name} {addr:#010x}"
+            );
+        }
+        // The byte on each side of the granule is another granule's, or nobody's.
+        let mut m = MemoryMap::new();
+        m.mark_code(granule, G);
+        if granule > region_base {
+            m.write8(granule - 1, 1);
+        }
+        if granule + G < region_end {
+            m.write8(granule + G, 1);
+        }
+        assert_eq!(m.generation(), 0, "{name} {granule:#010x}");
+        assert_eq!(m.take_changed_granules(), Vec::<u32>::new(), "{name}");
+    }
 }
 
 #[test]
-fn each_load_moves_the_generation_once() {
+fn writes_of_one_two_and_four_bytes_are_all_tested() {
+    let base = region("SDRAM").base + 3 * G;
+    for size in [1u32, 2, 4] {
+        for addr in [base, base + G - size] {
+            let mut m = MemoryMap::new();
+            m.mark_code(base, 1);
+            match size {
+                1 => m.write8(addr, 1),
+                2 => m.write16(addr, 1),
+                _ => m.write32(addr, 1),
+            }
+            assert_eq!(
+                m.take_changed_granules(),
+                vec![base],
+                "{size} at {addr:#010x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unaligned_write_over_a_boundary_tests_each_of_its_two_granules() {
+    let base = region("AXI SRAM").base;
+    let second = base + G;
+    for (marked, label) in [(base, "the first"), (second, "the second")] {
+        for (addr, size) in [(second - 2, 4u32), (second - 3, 4), (second - 1, 2)] {
+            let mut m = MemoryMap::new();
+            m.mark_code(marked, 1);
+            match size {
+                2 => m.write16(addr, 1),
+                _ => m.write32(addr, 1),
+            }
+            assert_eq!(
+                m.take_changed_granules(),
+                vec![marked],
+                "{label} marked, {size} at {addr:#010x}"
+            );
+            assert_eq!(m.generation(), 1);
+        }
+    }
+    // With both marked, both are recorded.
     let mut m = MemoryMap::new();
-    // A settings or persistent load: two loads, each inside one region. The counter moves
-    // once per call, not once per region or per byte.
+    m.mark_code(base, G + 1);
+    m.write32(second - 2, 1);
+    assert_eq!(m.take_changed_granules(), vec![base, second]);
+}
+
+#[test]
+fn a_write_partly_off_the_end_of_a_region_is_recorded() {
+    let spec = region("AXI SRAM");
+    let end = spec.base + spec.size as u32;
+    let mut m = MemoryMap::new();
+    m.mark_code(end - G, 1);
+    m.write32(end - 2, 0xFFFF_FFFF);
+    assert_eq!(m.take_changed_granules(), vec![end - G]);
+    assert_eq!(m.take_unmapped().len(), 1);
+}
+
+#[test]
+fn a_write_across_two_adjacent_regions_tests_both() {
+    // SRAM1/2 ends where SRAM3 starts: the write takes the byte-by-byte arm.
+    let sram3 = region("SRAM3").base;
+    for marked in [sram3 - G, sram3] {
+        let mut m = MemoryMap::new();
+        m.mark_code(marked, 1);
+        m.write32(sram3 - 2, 1);
+        assert_eq!(m.take_changed_granules(), vec![marked], "{marked:#010x}");
+    }
+}
+
+#[test]
+fn marking_a_span_marks_every_granule_it_touches() {
+    let base = region("AXI SRAM").base;
+    let mut m = MemoryMap::new();
+    // Two bytes before the second granule to two bytes into the fourth.
+    m.mark_code(base + G - 2, 2 * G + 4);
+    for granule in 0..5 {
+        m.write8(base + granule * G, 1);
+    }
+    assert_eq!(
+        m.take_changed_granules(),
+        (0..4).map(|g| base + g * G).collect::<Vec<_>>()
+    );
+    // A span over the boundary of two adjacent regions marks a granule in each.
+    let sram3 = region("SRAM3").base;
+    m.mark_code(sram3 - 2, 4);
+    m.write8(sram3 - 1, 1);
+    m.write8(sram3, 1);
+    assert_eq!(m.take_changed_granules(), vec![sram3 - G, sram3]);
+}
+
+#[test]
+fn marking_outside_ram_and_marking_nothing_do_nothing() {
+    let base = region("AXI SRAM").base;
+    let mut m = ticking_map();
+    // Flash, DTCM, a device window, unmapped space and the top of the address space.
+    for addr in [
+        0x0800_0000,
+        DTCM_BASE,
+        0x5000_0000,
+        0x6000_0000,
+        u32::MAX - 1,
+    ] {
+        m.mark_code(addr, 4);
+    }
+    m.mark_code(base, 0);
+    m.write32(base, 1);
+    assert_eq!(m.generation(), 0);
+}
+
+#[test]
+fn a_load_records_each_marked_granule_it_copies_over() {
+    let base = region("AXI SRAM").base;
+    let mut m = MemoryMap::new();
+    m.mark_code(base, 1);
+    m.mark_code(base + 2 * G, 1);
+    m.load(base + 2, &vec![7u8; (4 * G) as usize - 4]).unwrap();
+    assert_eq!(m.generation(), 2);
+    assert_eq!(m.take_changed_granules(), vec![base, base + 2 * G]);
+}
+
+#[test]
+fn a_load_to_unmarked_granules_moves_nothing() {
+    let mut m = MemoryMap::new();
     m.load(0x2400_0000, &[1u8; 8]).unwrap();
     m.load(0x3000_0000, &[2u8; 8]).unwrap();
-    assert_eq!(m.generation(), 2);
+    assert_eq!(m.generation(), 0);
     assert_eq!(m.read32(0x2400_0000), 0x0101_0101);
     assert_eq!(m.read32(0x3000_0000), 0x0202_0202);
 }
 
 #[test]
-fn a_refused_load_moves_the_generation_from_its_entry() {
+fn a_load_refused_part_way_records_what_it_copied_over() {
     let spec = region("AXI SRAM");
+    let end = spec.base + spec.size as u32;
     let mut m = MemoryMap::new();
-    let last = spec.base + spec.size as u32 - 4;
-    // Six bytes from four before the end: the last two are past the region, so the load is
-    // refused, and the four before it have already landed. The bump is taken at the entry,
-    // so the refused call counts whether bytes land or not; the only load that skips it is
-    // the empty one.
-    assert!(m.load(last, &[0xEEu8; 6]).is_err());
-    assert_eq!(m.read32(last), 0xEEEE_EEEE);
-    assert_eq!(m.generation(), 1);
+    m.mark_code(end - G, 1);
+    assert!(m.load(end - 4, &[0xEEu8; 6]).is_err());
+    assert_eq!(m.read32(end - 4), 0xEEEE_EEEE);
+    assert_eq!(m.take_changed_granules(), vec![end - G]);
 }
 
 #[test]
 fn an_empty_load_moves_nothing() {
     let mut m = MemoryMap::new();
+    m.mark_code(0x2400_0000, 1);
     m.load(0x2400_0000, &[]).unwrap();
     assert_eq!(m.generation(), 0);
 }
 
 #[test]
-fn a_reset_leaves_the_generation_and_the_ram_alone() {
+fn reads_never_move_the_generation() {
+    let base = region("AXI SRAM").base;
+    let mut m = ticking_map();
+    m.write32(base, 9);
+    m.mark_code(base, 1);
+    assert_eq!(m.read32(base), 9);
+    assert_eq!(m.read16(base + 2), 0);
+    assert_eq!(m.read8(base + 3), 0);
+    assert_eq!(m.read32(0x6000_0000), 0);
+    assert_eq!(m.read32(0x5000_0000), 0);
+    assert_eq!(m.generation(), 0);
+}
+
+#[test]
+fn a_reset_leaves_the_generation_the_marks_and_the_ram_alone() {
     let mut m = MemoryMap::new();
     m.write32(0x2400_0000, 4);
-    let generation = m.generation();
+    m.mark_code(0x2400_0000, 1);
     m.reset_peripherals(ResetCause::Software);
-    assert_eq!(m.generation(), generation);
+    assert_eq!(m.generation(), 0);
     assert_eq!(m.read32(0x2400_0000), 4);
+    m.write32(0x2400_0000, 5);
+    assert_eq!(m.generation(), 1);
 }

@@ -49,7 +49,8 @@ pub use irq::Irqs;
 pub use ltdc::{LTDC_BASE, LTDC_SIZE, Ltdc, LtdcRegisters};
 pub use machine::{cmm2_memory, cmm2_memory_with_rng_seed};
 pub use memory::{
-    AccessKind, DTCM_BASE, DTCM_SIZE, MemoryError, MemoryMap, REGIONS, RegionSpec, UnmappedAccess,
+    AccessKind, DTCM_BASE, DTCM_SIZE, GRANULE_BYTES, MemoryError, MemoryMap, REGIONS, RegionSpec,
+    UnmappedAccess,
 };
 pub use otg::{OTG_BASE, OTG_SIZE, Otg, OtgRegisters};
 pub use peripheral::{Peripheral, PeripheralAccess, RegisterStub, ResetCause, StubRegisters};

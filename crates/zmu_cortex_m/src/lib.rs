@@ -217,6 +217,8 @@ pub struct Processor {
     /// flash memory data
     ///
     pub code: FlashMemory,
+    /// Writes the flash array has taken, counted in `recache` and never reset.
+    code_writes: u64,
     ///
     /// ram data
     ///
@@ -404,6 +406,7 @@ impl Processor {
             lr: 0,
             // TODO make flash size configurable
             code: FlashMemory::new(65536, &vec![0; 65536].into_boxed_slice()),
+            code_writes: 0,
             // TODO make RAM size configurable
             sram: RAM::new_with_fill(0x2000_0000, 128 * 1024, 0xcd),
             itm_file: None,
@@ -583,8 +586,16 @@ impl Processor {
         }
     }
 
+    /// How many bus writes the flash array has taken. It only grows; reset leaves it. A cache of
+    /// code built from flash compares it to know whether a byte may have changed. Replacing the
+    /// array (`flash_memory`, `flash_memory_at`) is configuration and is not counted.
+    pub fn code_writes(&self) -> u64 {
+        self.code_writes
+    }
+
     /// Re-decode the cached instructions that cover a flash write.
     pub(crate) fn recache(&mut self, addr: u32, len: u32) {
+        self.code_writes += 1;
         if self.instruction_cache.is_empty() {
             return;
         }

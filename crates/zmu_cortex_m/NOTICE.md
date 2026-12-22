@@ -854,6 +854,15 @@ also on, `build.rs` stops.
   getter fails it. `the_mask_state_reports_what_real_instructions_set` in `tests/exports.rs`
   drives MSR, CPSID and an SVC and reads the results back, `the_mask_state_reads_the_defaults`
   there checks the reset state, and both call the export from outside the crate.
+- The fifth export (issue 74, M2, 2026-12-22): `Processor::code_writes` returns how many bus
+  writes the flash array has taken, so that a cache of code built from flash can tell that a byte
+  may have changed. A store to flash goes into the core's own array, which no other part of the
+  machine sees, and on this chip programming the flash is such stores. The count is taken in
+  `recache`, which every write to the array passes through and nothing else calls, only grows,
+  and is left alone by a reset. Replacing the array (`flash_memory`, `flash_memory_at`) is
+  configuration and is not counted. It writes nothing. The unit tests
+  `test_every_write_to_the_flash_array_is_counted_and_nothing_else_is` and
+  `test_a_flash_write_is_counted_before_the_instructions_are_cached` pin it.
 - The CONTROL byte is pinned against a second route to the same state (issue 74, M0,
   2026-11-26). Comparing the getter with itself cannot see a fault in the getter, and a getter
   packed as `u8::from(self.control) & 0b11` kept the whole suite green before this: the harness

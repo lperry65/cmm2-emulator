@@ -64,6 +64,10 @@ pub struct Counters {
     pub internal_errors: u64,
     /// Times the whole cache was dropped.
     pub cache_flushes: u64,
+    /// Written granules the strategy acted on by dropping the blocks built from them.
+    pub granule_changes: u64,
+    /// Cached blocks dropped for a written granule.
+    pub blocks_dropped: u64,
     /// Times the pool took a fresh mapping because the old one was full.
     pub pool_rotations: u64,
     /// Time in the pool: taking a region, sealing it, rotating.

@@ -1,4 +1,4 @@
-//! The four exports written for the JIT, called from outside the crate as a translating JIT
+//! Four of the exports written for the JIT, called from outside the crate as a translating JIT
 //! would call them: the IT-state setter, bulk cycle accounting, the closed-form SysTick and DWT
 //! catch-up, and the read-only mask state that the harness compares. Nothing in this build calls
 //! them but these tests.

@@ -5,7 +5,8 @@
 //! `CMM2_FIRMWARE=<path> CMM2_FIRMWARE_RC6=<path> \
 //!     cargo test -p cmm2-jit --release --test firmware -- --ignored --nocapture`
 //!
-//! There are three kinds of run: the 50-million-instruction run with a whole-RAM comparison every
+//! There are four kinds of run: the run of each image to the `>` prompt under the translating
+//! strategy, the 50-million-instruction run with a whole-RAM comparison every
 //! 100,000 blocks (100,000 instructions under the stub, which runs at block 1, and 3.2 million
 //! under the translating strategy, which runs at block 32), the short full-strength run that
 //! compares the whole of RAM at every block, and the pair that shows where the throttle reports
@@ -119,12 +120,13 @@ fn print_run(label: &str, report: &Report, counters: &Counters, host_time: Durat
     let micros = |time: Duration, per: u64| time.as_secs_f64() * 1e6 / per.max(1) as f64;
     let guard = &counters.guard;
     println!(
-        "{label}: {} instructions in {} blocks, {} cycles, {} device accesses, {:.1} s of host \
-         time; native {} instructions ({:.1}%) in {} native blocks; {} translations, {} cache \
-         flushes, {} pool rotations; steps {} (uncovered {}, bail {}, budget {}, stub {}, \
-         guard {}: stop_at {}, it_state {}, interrupt {}, thumb_clear {}, handler_mode {}, \
-         systick {}, wake {}); pool time {:.3} s ({:.2}% of host time, {:.2} us a translation), \
-         emit time {:.3} s ({:.2} us a translation)",
+        "{label}: {} instructions in {} blocks, {} cycles, {} device accesses, {:.1} s of \
+         host time; native {} instructions ({:.1}%) in {} native blocks; {} translations, {} \
+         cache flushes, {} pool rotations, {} granule changes, {} blocks dropped; steps {} \
+         (uncovered {}, bail {}, budget {}, stub {}, guard {}: stop_at {}, it_state {}, \
+         interrupt {}, thumb_clear {}, handler_mode {}, systick {}, wake {}); pool time {:.3} \
+         s ({:.2}% of host time, {:.2} us a translation), emit time {:.3} s ({:.2} us a \
+         translation)",
         report.instructions,
         report.blocks,
         report.cycles,
@@ -136,6 +138,8 @@ fn print_run(label: &str, report: &Report, counters: &Counters, host_time: Durat
         counters.translations,
         counters.cache_flushes,
         counters.pool_rotations,
+        counters.granule_changes,
+        counters.blocks_dropped,
         counters.steps(),
         counters.steps_uncovered,
         counters.steps_bail,
@@ -416,4 +420,108 @@ fn a_planted_ram_byte_is_named_at_once_and_later_with_the_throttle_under_the_jit
          {throttled} with ram_every 8 at block 1, and at {strict_wide} and {throttled_wide} at \
          block 32"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// To the prompt, on both images.
+// ---------------------------------------------------------------------------------------------
+
+/// What the first boot of a new machine asks, and what is typed at it. The firmware then resets
+/// and boots to the prompt.
+const SETUP_ANSWERS: [(&str, &[u8]); 3] = [
+    ("Keyboard type", b"1"),
+    ("HH:MM:SS", b"12:00:00\r"),
+    ("DD/MM/YY", b"12/11/26\r"),
+];
+
+/// The console is read, and typed at, every this many instructions.
+const SLICE: u64 = 1_000_000;
+
+/// How long the boot may take before the run is given up.
+const PROMPT_LIMIT: u64 = 700_000_000;
+
+/// The whole of RAM is compared every this many blocks of 32 instructions, and at the end of
+/// every slice: it makes each run take about a minute.
+const TO_PROMPT_RAM_EVERY: u64 = 1_000;
+
+/// Boots `firmware` to the `>` prompt, answering the setup questions on both machines, with no
+/// difference and the same console text on both.
+fn run_to_prompt(label: &str, firmware: &Firmware) {
+    let config = Config {
+        block: 32,
+        ram_every: TO_PROMPT_RAM_EVERY,
+    };
+    let (mut pair, jit) = real_machines(firmware, config);
+    let consoles = [
+        pair.interpreter().memory().console(),
+        pair.jit().memory().console(),
+    ];
+    let started = Instant::now();
+    let (mut answered, mut resets, mut text) = (0, 0, String::new());
+    let report = loop {
+        let report = pair.run(SLICE).expect("no difference");
+        assert_eq!(report.stop, Stop::InstructionLimit);
+        let output = consoles[0].take_output();
+        assert_eq!(output, consoles[1].take_output(), "the console text");
+        text.push_str(&String::from_utf8_lossy(&output));
+        if pair.jit().resets() != resets {
+            resets = pair.jit().resets();
+            text.clear();
+        }
+        if let Some((question, keys)) = SETUP_ANSWERS.get(answered)
+            && text.contains(question)
+        {
+            consoles.iter().for_each(|console| console.push_input(keys));
+            answered += 1;
+            text.clear();
+        }
+        if resets > 0 && text.contains("\r\n> ") {
+            break report;
+        }
+        assert!(
+            pair.jit().instruction_count() < PROMPT_LIMIT,
+            "no prompt: {text:?}"
+        );
+    };
+    let host_time = started.elapsed();
+    assert_eq!(answered, SETUP_ANSWERS.len());
+    let counters = jit.borrow().counters();
+    let instructions = pair.jit().instruction_count();
+    assert_eq!(pair.interpreter().instruction_count(), instructions);
+    assert_eq!(counters.internal_errors, 0, "{counters:?}");
+    assert_eq!(
+        counters.native_instructions + counters.steps(),
+        instructions,
+        "{counters:?}"
+    );
+    if cmm2_jit::available() {
+        // The boot writes its settings to the flash, which drops the whole cache, and writes
+        // over RAM that blocks were built from, which drops those. A rotation of the pool drops
+        // the whole cache too, once, so only the flushes over the rotations are the flash's. A
+        // refusal of memory would flush once as well, and must not have happened.
+        assert_eq!(counters.steps_stub, 0, "{counters:?}");
+        assert!(
+            counters.cache_flushes > counters.pool_rotations,
+            "{counters:?}"
+        );
+        assert!(counters.granule_changes > 0, "{counters:?}");
+        assert!(counters.blocks_dropped > 0, "{counters:?}");
+    }
+    let report = Report {
+        instructions,
+        ..report
+    };
+    print_run(label, &report, &counters, host_time);
+}
+
+#[test]
+#[ignore = "needs the real firmware: CMM2_FIRMWARE=<path> cargo test --release -- --ignored"]
+fn real_firmware_b5_under_the_jit_agrees_to_the_prompt() {
+    run_to_prompt("b5 under the JIT to the prompt", &firmware());
+}
+
+#[test]
+#[ignore = "needs the RC6 firmware: CMM2_FIRMWARE_RC6=<path> cargo test --release -- --ignored"]
+fn real_firmware_rc6_under_the_jit_agrees_to_the_prompt() {
+    run_to_prompt("RC6 under the JIT to the prompt", &firmware_rc6());
 }

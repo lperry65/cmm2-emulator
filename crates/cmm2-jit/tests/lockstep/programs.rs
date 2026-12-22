@@ -494,8 +494,8 @@ pub const FLASH_LOOP: [u16; 6] = [
 ];
 
 /// A loop that never ends and stores three times in every turn to AXI SRAM, between runs of
-/// ALU instructions: every store is the interpreter's and moves the generation, so every turn
-/// builds its four blocks again. Assembled for ARMv7-M Thumb at 0x08000100.
+/// ALU instructions: every store is the interpreter's, and none of them touches a byte a block
+/// was built from. Assembled for ARMv7-M Thumb at 0x08000100.
 pub const STORE_LOOP: [u16; 16] = [
     0xf240, // movw r5, #0 (0x08000100)
     0x0500, // (second half) (0x08000102)
@@ -513,4 +513,40 @@ pub const STORE_LOOP: [u16; 16] = [
     0x3a01, // subs r2, #1 (0x0800011a)
     0x4322, // orrs r2, r4 (0x0800011c)
     0xe7f4, // b.n 800010a <loop> (0x0800011e)
+];
+
+/// A loop in AXI SRAM that never ends and stores a counter every turn, to the address in the
+/// literal in its last two halfwords. Assembled for ARMv7-M Thumb at 0x24000000.
+pub const AXI_STORE: [u16; 12] = [
+    0x4d04, // 0x24000000 ldr r5, [pc, #16]
+    0x2000, // 0x24000002 movs r0, #0
+    0x2400, // 0x24000004 movs r4, #0
+    0x3001, // 0x24000006 adds r0, #1
+    0x6028, // 0x24000008 str r0, [r5, #0]
+    0x3401, // 0x2400000a adds r4, #1
+    0x2c14, // 0x2400000c cmp r4, #20
+    0xe7fa, // 0x2400000e b.n 24000006
+    0xe7fe, // 0x24000010 b.n 24000010
+    0xbf00, // 0x24000012 nop
+    0x0200, // 0x24000014 .word 0x24000200
+    0x2400, // 0x24000016 (second half)
+];
+
+/// Calls the subroutine in bank 2 sector 7, writes `adds r6,#9` over its first instruction with
+/// a plain store to the flash, and calls it again. Assembled for ARMv7-M Thumb at 0x08000100.
+pub const FLASH_PATCH: [u16; 14] = [
+    0x4c04, // 0x08000100 ldr r4, [pc, #16]
+    0x4d05, // 0x08000102 ldr r5, [pc, #20]
+    0xf243, // 0x08000104 movw r2, #0x3609
+    0x6209, // 0x08000106 (second half)
+    0x2600, // 0x08000108 movs r6, #0
+    0x47a0, // 0x0800010a blx r4
+    0x802a, // 0x0800010c strh r2, [r5, #0]
+    0x47a0, // 0x0800010e blx r4
+    0xe7fe, // 0x08000110 b.n 8000110
+    0xbf00, // 0x08000112 nop
+    0x0001, // 0x08000114 .word 0x081e0001
+    0x081e, // 0x08000116 (second half)
+    0x0000, // 0x08000118 .word 0x081e0000
+    0x081e, // 0x0800011a (second half)
 ];

@@ -23,6 +23,10 @@ use crate::usb::UsbPort;
 pub const DTCM_BASE: u32 = 0x2000_0000;
 pub const DTCM_SIZE: usize = 128 * 1024;
 
+/// The unit in which the map records that bytes a block was built from have changed. A power of
+/// two, so that it can be tuned.
+pub const GRANULE_BYTES: u32 = 256;
+
 /// How many unmapped accesses are kept; later ones are only counted.
 const LOG_LIMIT: usize = 1024;
 
@@ -112,7 +116,13 @@ impl std::error::Error for MemoryError {}
 struct Region {
     base: u32,
     data: Box<[u8]>,
+    /// One per granule of `data`: set while a cached block is built from bytes in it.
+    marks: Box<[bool]>,
 }
+
+/// The granule size as an offset shift.
+const GRANULE_SHIFT: u32 = GRANULE_BYTES.trailing_zeros();
+const _: () = assert!(GRANULE_BYTES.is_power_of_two());
 
 struct Window {
     base: u32,
@@ -130,16 +140,16 @@ pub struct MemoryMap {
     trace: Option<Trace>,
     unmapped: Vec<UnmappedAccess>,
     dropped: u64,
-    /// Counts every write this map takes and every flash change the CPU applies, so a
-    /// translated block can tell whether bytes it was built from may have changed. Bumped at
-    /// the entry of `write_bytes` and of `load`, before any byte lands: device-window writes
-    /// bump it too, and that over-invalidation is safe, because invalidation only ever drops
-    /// cached blocks and a spurious drop costs a re-translation. What it may not miss is a
-    /// write to a region a block was fetched from; a write arm that skipped the bump would
-    /// leave a stale block. The flash and the DTCM are the core's own windows and the map
-    /// never sees a store to them, so the CPU bumps here in `Cpu::apply`, and section 8 of the
-    /// M1 plan keeps DTCM blocks out of any cache.
-    generation: Cell<u64>,
+    /// Moves each time a write touches a marked granule, so a translated block's cache can tell
+    /// with one comparison that bytes it was built from may have changed. A write to an unmarked
+    /// granule, to a device or to nothing leaves it. The flash is the core's own window and the
+    /// map never sees a store to it, so the core counts those itself; the DTCM is the core's
+    /// too, and no block is cached from it.
+    generation: u64,
+    /// The granules (by base address) whose mark a write cleared, since the last take. A
+    /// cleared mark is listed once, so the list is bounded by the number of granules as long as
+    /// the caller takes it before it marks again.
+    changed: Vec<u32>,
     pc: Rc<Cell<u32>>,
     flash_ops: FlashOps,
     clock: Clock,
@@ -164,6 +174,7 @@ impl MemoryMap {
             .map(|spec| Region {
                 base: spec.base,
                 data: vec![0; spec.size].into_boxed_slice(),
+                marks: vec![false; spec.size.div_ceil(GRANULE_BYTES as usize)].into_boxed_slice(),
             })
             .collect();
         let clock = Clock::new();
@@ -174,7 +185,8 @@ impl MemoryMap {
             trace: None,
             unmapped: Vec::new(),
             dropped: 0,
-            generation: Cell::new(0),
+            generation: 0,
+            changed: Vec::new(),
             pc: Rc::new(Cell::new(0)),
             flash_ops: FlashOps::new(),
             usb_port: UsbPort::new(clock.clone()),
@@ -358,13 +370,9 @@ impl MemoryMap {
     }
 
     /// Copies `bytes` to `addr`. Stops at the first unmapped byte, so the bytes before it
-    /// have already been copied. A load is how settings and persistent state land in RAM, and
-    /// it moves the generation before any byte lands: bytes copied before a refusal can stale
-    /// a cached block, and a refusal alone, which copies nothing, at worst drops one.
+    /// have already been copied, and the marked granules among them are recorded. A load is how
+    /// settings and persistent state land in RAM.
     pub fn load(&mut self, addr: u32, bytes: &[u8]) -> Result<(), MemoryError> {
-        if !bytes.is_empty() {
-            self.bump_generation();
-        }
         let mut addr = addr;
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -374,6 +382,7 @@ impl MemoryMap {
             let data = &mut self.regions[region].data;
             let n = rest.len().min(data.len() - offset);
             data[offset..offset + n].copy_from_slice(&rest[..n]);
+            self.written(region, offset, n);
             rest = &rest[n..];
             addr = addr.wrapping_add(n as u32);
         }
@@ -390,15 +399,55 @@ impl MemoryMap {
         self.dropped
     }
 
-    /// The current write generation, for the CPU's read-only view and the JIT's block cache.
+    /// The change counter: it moves when a marked granule is written, for the CPU's read-only
+    /// view and the JIT's block cache.
     pub fn generation(&self) -> u64 {
-        self.generation.get()
+        self.generation
     }
 
-    /// Moves the generation. The CPU calls this for the flash changes it applies itself, which
-    /// go into the core's own array and never reach `write_bytes`.
-    pub(crate) fn bump_generation(&self) {
-        self.generation.set(self.generation.get() + 1);
+    /// Marks every RAM granule that holds one of the `len` bytes at `addr`: a cached block is
+    /// built from them. The next write to such a granule clears its mark, lists it and moves
+    /// the change counter. Bytes that are not in a RAM region are left alone. No write may come
+    /// between reading the bytes and marking them: it would find no mark and go unrecorded.
+    pub fn mark_code(&mut self, addr: u32, len: u32) {
+        let mut at = u64::from(addr) & !u64::from(GRANULE_BYTES - 1);
+        let end = u64::from(addr) + u64::from(len);
+        while len > 0 && at < end {
+            if let Some((region, offset)) = u32::try_from(at).ok().and_then(|a| self.locate(a)) {
+                self.regions[region].marks[offset >> GRANULE_SHIFT] = true;
+            }
+            at += u64::from(GRANULE_BYTES);
+        }
+    }
+
+    /// Takes the granules (by base address) written since the last call, in the order they
+    /// were first written. The take empties the list for every other reader. Each listed granule
+    /// moved the change counter by one, so a reader that gets fewer granules than the counter
+    /// has moved since it last looked has lost changes and must drop everything it cached.
+    pub fn take_changed_granules(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The mark test of a write of `len` bytes, at least one, at `offset` in `region`: every
+    /// write that lands in RAM comes through here.
+    #[inline]
+    fn written(&mut self, region: usize, offset: usize, len: usize) {
+        let first = offset >> GRANULE_SHIFT;
+        let last = (offset + len - 1) >> GRANULE_SHIFT;
+        for granule in first..=last {
+            if self.regions[region].marks[granule] {
+                self.record_change(region, granule);
+            }
+        }
+    }
+
+    #[cold]
+    fn record_change(&mut self, region: usize, granule: usize) {
+        let region = &mut self.regions[region];
+        region.marks[granule] = false;
+        self.changed
+            .push(region.base + ((granule as u32) << GRANULE_SHIFT));
+        self.generation += 1;
     }
 
     /// The region holding `addr` and the offset into it.
@@ -495,15 +544,14 @@ impl MemoryMap {
         out
     }
 
-    /// `value` is only for the log; `bytes` is what is stored. Moves the generation at the
-    /// entry, before any byte lands, so every arm of it — the whole write to a region, the
-    /// device window, and the partly unmapped byte loop — is covered.
+    /// `value` is only for the log; `bytes` is what is stored. Both arms that land bytes in RAM,
+    /// the whole write to a region and the partly unmapped byte loop, test the marks.
     fn write_bytes<const N: usize>(&mut self, addr: u32, bytes: [u8; N], value: u32) {
-        self.bump_generation();
         if let Some((region, offset)) = self.locate(addr)
             && let Some(dst) = self.regions[region].data.get_mut(offset..offset + N)
         {
             dst.copy_from_slice(&bytes);
+            self.written(region, offset, N);
             return;
         }
         if let Some((device, offset)) = self.window(addr, N as u8) {
@@ -514,7 +562,10 @@ impl MemoryMap {
         let mut missed = false;
         for (i, byte) in bytes.into_iter().enumerate() {
             match self.locate(addr.wrapping_add(i as u32)) {
-                Some((region, offset)) => self.regions[region].data[offset] = byte,
+                Some((region, offset)) => {
+                    self.regions[region].data[offset] = byte;
+                    self.written(region, offset, 1);
+                }
                 None => missed = true,
             }
         }

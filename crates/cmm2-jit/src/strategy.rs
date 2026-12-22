@@ -13,12 +13,21 @@
 //!
 //! The cache is keyed by the guest address and holds no address of generated code: an entry
 //! holds the pool's [`Slot`] for the block's region, what the guard needs to know of the block,
-//! and the generation of the machine's memory it was built under. A change of generation drops
-//! the whole cache, and so does a rotation of the pool, because the slots of the old mapping
-//! name nothing in the new one. A flush only clears the table and never unmaps (`flush_cache`
-//! is the one place the invalidation lives, for the 256-byte granule of a later stage to
-//! replace). Blocks in the DTCM are never built: `plan_block` refuses them, because no counter
-//! sees a store to that window.
+//! and the granules of [`GRANULE_BYTES`] bytes that the instructions it depends on lie in. An
+//! `Interpret` entry depends on its one instruction. The strategy marks those bytes in the
+//! machine's memory as it caches the entry, so the invariant is: every live entry built from RAM
+//! has all its granules marked, or has a granule on the memory's list of written ones, or the
+//! counter has moved further than that list accounts for, because another reader took it. An
+//! index from granule to entries finds what a write touched.
+//!
+//! At block entry the strategy compares one number, `Cpu::code_generation`. If it has not moved,
+//! the cache is current. If it has, the strategy takes the list of written granules and drops the
+//! entries that overlap one, or, if the flash was written, drops everything: the flash is not
+//! marked, because the core only counts its writes. A rotation of the pool drops everything too,
+//! because the slots of the old mapping name nothing in the new one. A flush only clears the
+//! table and never unmaps. Blocks in the DTCM are never built: `plan_block` refuses them,
+//! because no counter sees a store to that window. A translated block holds no store, so no block
+//! can change its own bytes while it runs; native stores would need a rule of their own.
 //!
 //! The pool is made when the first block needs it. If the host refuses memory, at that point or
 //! later, the strategy is the interpreter for the rest of the run, with the cache dropped.
@@ -31,7 +40,7 @@ use crate::counters::Counters;
 use crate::guard::{self, BlockFacts as GuardBlock, MachineFacts, Refusal};
 use crate::host::native::{BlockFacts, Exit, NativeError, compile, run_code};
 use crate::host::pool::{CodePool, Slot};
-use cmm2_core::{Cpu, ExecutionStrategy, Fault};
+use cmm2_core::{Cpu, ExecutionStrategy, Fault, GRANULE_BYTES};
 
 /// The pool's size. Pages are handed out a region at a time and cost memory only as they are
 /// used, so a large mapping is cheap.
@@ -46,10 +55,27 @@ enum Entry {
     Native { slot: Slot, facts: Rc<BlockFacts> },
 }
 
-/// A cache entry and the generation of the machine's memory it was built under.
+/// A cache entry and the granules, by base address, of the first and last byte it depends on.
 struct Cached {
-    generation: u64,
+    first: u32,
+    last: u32,
     entry: Entry,
+}
+
+impl Cached {
+    /// An entry that depends on the `len` bytes, at least one, at `start`.
+    fn new(entry: Entry, start: u32, len: u32) -> Cached {
+        let granule = |address: u32| address & !(GRANULE_BYTES - 1);
+        Cached {
+            first: granule(start),
+            last: granule(start + (len - 1)),
+            entry,
+        }
+    }
+
+    fn granules(&self) -> impl Iterator<Item = u32> {
+        (self.first..=self.last).step_by(GRANULE_BYTES as usize)
+    }
 }
 
 /// Why an instruction went to the interpreter, for the counters.
@@ -73,8 +99,12 @@ pub struct Jit {
     /// The host refused memory: every instruction is the interpreter's from here on.
     refused: bool,
     cache: HashMap<u32, Cached>,
+    /// The addresses of the entries that depend on each granule, by the granule's base.
+    index: HashMap<u32, Vec<u32>>,
     /// The generation the cache was last judged against; `None` before the first block.
     generation: Option<u64>,
+    /// The flash writes counted when it was.
+    flash_writes: u64,
     counters: Counters,
 }
 
@@ -99,7 +129,9 @@ impl Jit {
             pool_bytes: bytes,
             refused: false,
             cache: HashMap::new(),
+            index: HashMap::new(),
             generation: None,
+            flash_writes: 0,
             counters: Counters::default(),
         }
     }
@@ -121,10 +153,62 @@ impl Jit {
     }
 
     /// Drops every cached block, and no mapping: old regions stay where they are until the pool
-    /// fills. The one place the cache is invalidated, so that a finer rule can replace it.
+    /// fills. Marks left in the memory are harmless: a write to one drops nothing.
     fn flush_cache(&mut self) {
         self.cache.clear();
+        self.index.clear();
         self.counters.cache_flushes += 1;
+    }
+
+    /// Drops the entry at `pc`, if there is one, from the cache and the index.
+    fn remove_entry(&mut self, pc: u32) -> bool {
+        let Some(cached) = self.cache.remove(&pc) else {
+            return false;
+        };
+        for granule in cached.granules() {
+            if let Some(entries) = self.index.get_mut(&granule) {
+                entries.retain(|&other| other != pc);
+                if entries.is_empty() {
+                    self.index.remove(&granule);
+                }
+            }
+        }
+        true
+    }
+
+    /// Drops every entry that depends on a byte of the granule at `granule`.
+    fn drop_granule(&mut self, granule: u32) {
+        for pc in self.index.remove(&granule).unwrap_or_default() {
+            if self.remove_entry(pc) {
+                self.counters.blocks_dropped += 1;
+            }
+        }
+    }
+
+    /// Drops what the writes since the last block have made stale: everything if the flash was
+    /// written, otherwise the entries of the written granules. The list of written granules is
+    /// taken once, so another reader of the same memory (a second `Jit` on the `Cpu`) can
+    /// empty it first. Each listed granule moves the generation by one, so a list shorter than
+    /// the generation's movement has lost some, and everything is dropped.
+    fn invalidate(&mut self, cpu: &mut Cpu, generation: u64) {
+        let flash_writes = cpu.flash_writes();
+        let changed = cpu.memory().take_changed_granules();
+        if let Some(seen) = self.generation {
+            // Wrapping, so that counts which do not follow from the last ones read as a loss.
+            let recorded = generation
+                .wrapping_sub(flash_writes)
+                .wrapping_sub(seen.wrapping_sub(self.flash_writes));
+            if flash_writes != self.flash_writes || recorded != changed.len() as u64 {
+                self.flush_cache();
+            } else {
+                for granule in changed {
+                    self.counters.granule_changes += 1;
+                    self.drop_granule(granule);
+                }
+            }
+        }
+        self.generation = Some(generation);
+        self.flash_writes = flash_writes;
     }
 
     /// The host refused memory: stop translating for the rest of the run.
@@ -156,25 +240,27 @@ impl Jit {
     }
 
     /// The cached entry for `pc`, built from the machine's memory when there is none.
-    fn entry_for(&mut self, cpu: &mut Cpu, pc: u32, generation: u64) -> Result<Entry, Why> {
+    fn entry_for(&mut self, cpu: &mut Cpu, pc: u32) -> Result<Entry, Why> {
         match self.cache.get(&pc) {
-            Some(cached) if cached.generation == generation => Ok(cached.entry.clone()),
-            _ => self.translate(cpu, pc, generation),
+            Some(cached) => Ok(cached.entry.clone()),
+            None => self.translate(cpu, pc),
         }
     }
 
-    fn insert(&mut self, pc: u32, generation: u64, entry: Entry) -> Entry {
-        let cached = Cached {
-            generation,
-            entry: entry.clone(),
-        };
+    /// Caches `entry` for `pc`, which depends on the `len` bytes there, and marks them.
+    fn insert(&mut self, cpu: &mut Cpu, pc: u32, len: u32, entry: Entry) -> Entry {
+        cpu.memory().mark_code(pc, len);
+        let cached = Cached::new(entry.clone(), pc, len);
+        for granule in cached.granules() {
+            self.index.entry(granule).or_default().push(pc);
+        }
         self.cache.insert(pc, cached);
         entry
     }
 
     /// Plan, build and compile the block at `pc`. A fetch the plan refuses (a device window,
     /// unmapped space, the DTCM) caches nothing: the interpreter owns it.
-    fn translate(&mut self, cpu: &mut Cpu, pc: u32, generation: u64) -> Result<Entry, Why> {
+    fn translate(&mut self, cpu: &mut Cpu, pc: u32) -> Result<Entry, Why> {
         let plan = cpu.plan_block(BLOCK_CAP);
         let Some(block) = build(&plan) else {
             return Err(Why::Uncovered);
@@ -184,8 +270,16 @@ impl Jit {
             .iter()
             .take_while(|planned| planned.coverage == Coverage::Covered)
             .count();
+        // The bytes of the first `count` instructions of the plan.
+        let span = |count: usize| {
+            let end = plan
+                .code
+                .get(count)
+                .map_or(plan.next, |(address, _)| *address);
+            end.wrapping_sub(pc)
+        };
         if native == 0 {
-            return Ok(self.insert(pc, generation, Entry::Interpret));
+            return Ok(self.insert(cpu, pc, span(1), Entry::Interpret));
         }
         // The block ends in an instruction the generated code does not run: compile what comes
         // before it, and the next call finds the interpreter's instruction at its own address.
@@ -221,7 +315,7 @@ impl Jit {
                 self.counters.pool_time += time.pool;
                 self.counters.emit_time += time.emit;
                 let facts = Rc::new(facts);
-                Ok(self.insert(pc, generation, Entry::Native { slot, facts }))
+                Ok(self.insert(cpu, pc, span(native), Entry::Native { slot, facts }))
             }
             Err(NativeError::Pool(_)) => {
                 self.refuse();
@@ -230,7 +324,7 @@ impl Jit {
             Err(_) => {
                 // The builder covered an instruction the emitter does not take: nothing to run
                 // here, and the same answer every time, so the cache remembers it.
-                self.insert(pc, generation, Entry::Interpret);
+                self.insert(cpu, pc, span(native), Entry::Interpret);
                 Err(Why::Internal)
             }
         }
@@ -279,12 +373,9 @@ impl ExecutionStrategy for Jit {
         let pc = cpu.pc();
         let generation = cpu.code_generation();
         if self.generation != Some(generation) {
-            if self.generation.is_some() {
-                self.flush_cache();
-            }
-            self.generation = Some(generation);
+            self.invalidate(cpu, generation);
         }
-        let entry = match self.entry_for(cpu, pc, generation) {
+        let entry = match self.entry_for(cpu, pc) {
             Ok(entry) => entry,
             Err(why) => return self.step(cpu, why),
         };
@@ -304,7 +395,7 @@ impl ExecutionStrategy for Jit {
                 // pool rotates, so nothing but a bug leaves one here. It is a miss all the same:
                 // the entry goes, this instruction is one step, and the next visit builds the
                 // block again.
-                self.cache.remove(&pc);
+                self.remove_entry(pc);
                 return self.step(cpu, Why::Internal);
             }
         };

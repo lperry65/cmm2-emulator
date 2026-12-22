@@ -183,8 +183,7 @@ pub struct GuardFacts {
     pub cycles_to_systick_expiry: Option<u64>,
     /// The cycle of the earliest device wake asked for.
     pub next_wake: Option<u64>,
-    /// The write generation of section 8; a cached block runs only while it still reads the
-    /// value recorded at its translation.
+    /// The code-change counter, as `Cpu::code_generation` reads it.
     pub generation: u64,
 }
 
@@ -396,6 +395,8 @@ pub struct BlockPlan {
     pub code: Vec<(u32, GuestInstr)>,
     /// Why the walk stopped.
     pub stop: PlanStop,
+    /// The address after the last instruction in `code`.
+    pub next: u32,
 }
 
 /// Why a `Cpu::plan_block` walk stopped.
@@ -607,12 +608,8 @@ impl Cpu {
     }
 
     /// Carries out the flash changes the controller asked for. They go through the core's own
-    /// writes, which also refresh its decoded instructions. The map never sees these writes,
-    /// so the generation the JIT's block cache reads is moved here.
+    /// writes, which also refresh its decoded instructions and count as flash writes.
     fn apply(&mut self, ops: Vec<FlashOp>) {
-        if !ops.is_empty() {
-            self.memory.borrow().bump_generation();
-        }
         for op in ops {
             match op {
                 FlashOp::Erase { base, len } => {
@@ -752,19 +749,24 @@ impl Cpu {
         self.processor.mask_state()
     }
 
-    /// The write generation of the machine's memory: the code-generation counter of section 8
-    /// of the M1 plan. It moves on every write the map takes and on every flash change
-    /// `apply` carries out; a cached block records it at translation and a translated block
-    /// runs only while it still reads the same. Once the machine is built — the image
-    /// `Cpu::new` copies into flash precedes any planning — three paths change code bytes
-    /// without moving it. A raw guest store into the flash window writes the core's own array and refreshes
-    /// its decode — this fork has no FMC gate to refuse the store at all, itself a flagged
-    /// fidelity gap outside M1's contract — and does not bump. `Cpu::load_settings` and
-    /// `Cpu::load_persistent` write flash through the core with no bump, safe only because
-    /// they run before any cached block can exist. And stores into the DTCM are not counted,
-    /// because `plan_block` refuses DTCM blocks and no cached code there can go stale.
+    /// The code-change counter a block cache compares: the map's count of writes to marked RAM
+    /// granules, plus the core's count of writes to its flash. Both only grow, so the sum moves
+    /// exactly when one of them does, and a cached block built from RAM (its bytes marked with
+    /// `MemoryMap::mark_code`) or from flash is current while the sum stays. The map's
+    /// `take_changed_granules` says which RAM granules changed, and `flash_writes` whether the
+    /// flash did. Every write that can change a byte a cached block was built from reaches one
+    /// of the two counts: a write to a marked RAM granule reaches the first, and a write to the
+    /// flash (a guest store, an FMC erase, `load_settings` or `load_persistent`) the second.
+    /// Stores into the DTCM are counted by neither, because `plan_block` refuses DTCM blocks and
+    /// no cached code there can go stale. A reader of the list must follow the rule on
+    /// `MemoryMap::take_changed_granules`, whose counter is this sum less `flash_writes`.
     pub fn code_generation(&self) -> u64 {
-        self.memory.borrow().generation()
+        self.memory.borrow().generation() + self.flash_writes()
+    }
+
+    /// How many writes the core's flash has taken: guest stores, applied erases and loads.
+    pub fn flash_writes(&self) -> u64 {
+        self.processor.code_writes()
     }
 
     /// The IT state of the instruction stream, as `Processor::get_itstate` reports it. The
@@ -916,6 +918,7 @@ impl Cpu {
                 return BlockPlan {
                     code,
                     stop: PlanStop::Refused { addr, window },
+                    next: addr,
                 };
             }
             let low = self.fetch_half(addr);
@@ -925,6 +928,7 @@ impl Cpu {
                     return BlockPlan {
                         code,
                         stop: PlanStop::Refused { addr: next, window },
+                        next: addr,
                     };
                 }
                 let high = self.fetch_half(next);
@@ -944,6 +948,7 @@ impl Cpu {
         BlockPlan {
             code,
             stop: PlanStop::Cap,
+            next: addr,
         }
     }
 

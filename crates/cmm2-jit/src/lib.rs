@@ -12,9 +12,11 @@
 //! memory, `Jit` is the interpreter, as [`Stub`] is. On every other host `Jit` and `Stub` are
 //! the same thing, and [`available`] says so.
 //! The exports written for the JIT are `Processor::set_itstate`,
-//! `Processor::account_cycles`, `Processor::catch_up_counters` and the read-only
-//! `Processor::mask_state`, which the harness compares. The strategy calls the third, through
-//! the core's block exit, and neither of the first two.
+//! `Processor::account_cycles`, `Processor::catch_up_counters`, the read-only
+//! `Processor::mask_state`, which the harness compares, and the read-only
+//! `Processor::code_writes`, which counts the writes to the flash. The strategy calls the third
+//! through the core's block exit and the fifth through `Cpu::flash_writes`, and neither of the
+//! first two.
 
 use cmm2_core::{Cpu, ExecutionStrategy, Fault};
 
