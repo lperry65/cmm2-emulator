@@ -1,0 +1,89 @@
+' tm_basic: what plain BASIC costs, by TIMER. It writes to its own arrays, to page 3 and
+' to tm_basic.dat, which it deletes. See README.md, also for why pages 3 and 4.
+{include common.in}
+CONST REPEATS = 16, BYTES = 16384
+DIM INTEGER once(15), twice(15), store(BYTES \ 4), s, i, page.size
+DIM FLOAT x
+begin "us"
+IF MM.INFO(EXISTS FILE "{program}.dat") THEN stop.with "{program}.dat is there: see README.md"
+in.mode "1.8"
+in.mode "8.12"
+KILL "{program}.dat"
+finish
+END
+SUB in.mode(m$)
+  use.mode m$
+  page.size = MM.HRES * MM.VRES
+  IF m$ = "8.12" THEN page.size = page.size * 2
+  check.ram MM.INFO(PAGE ADDRESS 3), page.size
+  check.ram MM.INFO(PAGE ADDRESS 4), page.size
+  check.ram PEEK(VARADDR store()), 2 * BYTES
+  run.test "for_loop", 0, 20000
+  run.test "int_sum", 0, 2000
+  run.test "float_sum", 0, 2000
+  run.test "memory_set", page.size, 1
+  run.test "memory_copy", page.size, 1
+  run.test "page_copy", page.size, 1
+  run.test "save_data", 0, BYTES
+  run.test "load_data", 0, BYTES
+END SUB
+' each test is timed for n and for 2n; the file has the lowest, middle and highest of each
+SUB run.test(t$, size%, n%)
+  LOCAL INTEGER r
+  ' the console sends by interrupt: let it finish the lines before, so they are not in the figure
+  PAUSE 40
+  FOR r = 0 TO REPEATS - 1
+    IF t$ = "load_data" THEN SAVE DATA "{program}.dat", PEEK(VARADDR store()), n%
+    once(r) = time.of(t$, n%)
+    IF t$ = "load_data" THEN SAVE DATA "{program}.dat", PEEK(VARADDR store()), 2 * n%
+    twice(r) = time.of(t$, 2 * n%)
+  NEXT
+  SORT once()
+  SORT twice()
+  lines.out = lines.out + 1
+  LOCAL STRING of.n$, of.2n$
+  of.n$ = STR$(once(0)) + "," + STR$(once(REPEATS \ 2 - 1)) + "," + STR$(once(REPEATS - 1))
+  of.2n$ = STR$(twice(0)) + "," + STR$(twice(REPEATS \ 2 - 1)) + "," + STR$(twice(REPEATS - 1))
+  emit "RESULT,{program}," + t$ + ",-," + STR$(size%) + ",0," + STR$(n%) + "," + of.n$ + "," + of.2n$
+END SUB
+FUNCTION time.of(t$, n%) AS INTEGER
+  LOCAL FLOAT began
+  LOCAL INTEGER p3, p4, count, array
+  p3 = MM.INFO(PAGE ADDRESS 3)
+  p4 = MM.INFO(PAGE ADDRESS 4)
+  count = page.size \ 2
+  array = PEEK(VARADDR store())
+  s = 0
+  x = 0
+  began = TIMER
+  SELECT CASE t$
+    CASE "for_loop"
+      FOR i = 1 TO n%
+      NEXT
+    CASE "int_sum"
+      FOR i = 1 TO n%
+        s = s + i
+      NEXT
+    CASE "float_sum"
+      FOR i = 1 TO n%
+        x = x + 1.5
+      NEXT
+    CASE "memory_set"
+      FOR i = 1 TO n%
+        MEMORY SET SHORT p3, &HF024, count
+      NEXT
+    CASE "memory_copy"
+      FOR i = 1 TO n%
+        MEMORY COPY p4, p3, page.size
+      NEXT
+    CASE "page_copy"
+      FOR i = 1 TO n%
+        PAGE COPY 4 TO 3
+      NEXT
+    CASE "save_data"
+      SAVE DATA "{program}.dat", array, n%
+    CASE "load_data"
+      LOAD DATA "{program}.dat", array
+  END SELECT
+  time.of = INT((TIMER - began) * 1000 + 0.5)
+END FUNCTION

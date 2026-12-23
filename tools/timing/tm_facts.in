@@ -1,0 +1,47 @@
+' tm_facts: how the chip is set up, in two display modes. It writes to nothing but its own
+' array. See README.md.
+{include common.in}
+{include csub.in}
+DIM INTEGER tiny(31), mid(511), big(32767), at(31), count, i
+DIM STRING names(31) LENGTH 12
+DO
+  READ names(count), at(count)
+  IF names(count) = "" THEN EXIT DO
+  count = count + 1
+LOOP
+begin "hex"
+show.code
+facts "1.8"
+facts "8.12"
+finish
+END
+SUB facts(m$)
+  use.mode m$
+  a(0) = 2: a(2) = count
+  FOR i = 0 TO count - 1
+    a(16 + i) = at(i)
+  NEXT
+  tm a()
+  FOR i = 0 TO count - 1
+    fact names(i), HEX$(at(i), 8), a(16 + i)
+  NEXT
+  fact "CONTROL", "-", a(3)
+  fact "stack", "-", a(4)
+  fact "stack_end", "-", MM.INFO(HEAPEND)
+  fact "code", "-", PEEK(CFUNADDR tm)
+  fact "array_256b", "-", PEEK(VARADDR tiny())
+  fact "array_4k", "-", PEEK(VARADDR mid())
+  fact "array_256k", "-", PEEK(VARADDR big())
+END SUB
+SUB fact(n$, where$, v%)
+  lines.out = lines.out + 1
+  emit "FACT," + n$ + "," + where$ + "," + HEX$(v%, 8)
+END SUB
+' MPU_RBAR and MPU_RASR are those of the region MPU_RNR names. To see another I would have to
+' write to MPU_RNR, and this program writes to no register.
+DATA "CPUID", &HE000ED00, "ACTLR", &HE000E008, "CCR", &HE000ED14, "CACR", &HE000EF9C
+DATA "CLIDR", &HE000ED78, "CTR", &HE000ED7C, "CSSELR", &HE000ED84, "CCSIDR", &HE000ED80
+DATA "MPU_TYPE", &HE000ED90, "MPU_CTRL", &HE000ED94, "MPU_RNR", &HE000ED98
+DATA "MPU_RBAR", &HE000ED9C, "MPU_RASR", &HE000EDA0, "FLASH_ACR", &H52002000
+DATA "", 0
+{csub}

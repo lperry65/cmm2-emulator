@@ -1,0 +1,60 @@
+OPTION EXPLICIT
+OPTION DEFAULT NONE
+DIM INTEGER lines.out
+DIM STRING first.mode
+' ---- the result file, which is also shown on the console
+SUB emit(s$)
+  PRINT s$
+  PRINT #1, s$
+END SUB
+SUB begin(unit$)
+  first.mode = mode.now$()
+  OPEN "{program}.csv" FOR OUTPUT AS #1
+  emit "FORMAT,2"
+  emit "PROGRAM,{program}"
+  emit "UNIT," + unit$
+  emit "FIRMWARE," + STR$(MM.INFO(VERSION), 1, 6)
+  emit "CPU," + STR$(MM.INFO(CPUSPEED))
+  emit "DATE," + DATE$ + " " + TIME$
+END SUB
+SUB finish
+  emit "END," + STR$(lines.out)
+  CLOSE #1
+  set.mode first.mode
+  PRINT "{program}.csv is written"
+END SUB
+SUB stop.with(why$)
+  emit "STOPPED," + why$
+  CLOSE #1
+  set.mode first.mode
+  PRINT "{program} stopped: "; why$
+  END
+END SUB
+' ---- the display mode, as 1.8 for MODE 1,8
+FUNCTION mode.now$()
+  mode.now$ = STR$(MM.INFO(MODE))
+END FUNCTION
+SUB set.mode(m$)
+  IF mode.now$() <> m$ THEN MODE VAL(FIELD$(m$, 1, ".")), VAL(FIELD$(m$, 2, "."))
+END SUB
+SUB use.mode(m$)
+  LOCAL INTEGER i
+  set.mode m$
+  emit "MODE," + mode.now$()
+  IF MM.INFO(MAX PAGES) < 4 THEN stop.with "there is no page 4"
+  FOR i = 0 TO 4
+    emit "PAGE," + STR$(i) + "," + HEX$(MM.INFO(PAGE ADDRESS i), 8)
+  NEXT
+END SUB
+' ---- the memories there are: AXI RAM, SRAM1 and 2, SDRAM (and flash, which is only read)
+FUNCTION inside(at%, size%, base%, length%) AS INTEGER
+  inside = (at% >= base% AND at% + size% <= base% + length%)
+END FUNCTION
+SUB check.ram(at%, size%)
+  IF size% > 0 THEN
+    IF inside(at%, size%, &H24000000, &H80000) THEN EXIT SUB
+    IF inside(at%, size%, &H30000000, &H40000) THEN EXIT SUB
+    IF inside(at%, size%, &HD0000000, &H2000000) THEN EXIT SUB
+  ENDIF
+  stop.with "no memory at " + HEX$(at%, 8) + " for " + STR$(size%)
+END SUB

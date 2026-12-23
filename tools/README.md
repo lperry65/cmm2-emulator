@@ -46,3 +46,8 @@ runs, the input gets mixed with the script's commands.
     python3 -m unittest discover -s tools -v
 
 The tests use a fake board on a pseudo-terminal and never open a real port.
+
+## timing/
+
+Four BASIC programs that measure on the board what instructions, memory and plain BASIC cost, and a
+script that puts two sets of results side by side. See [timing/README.md](timing/README.md).

@@ -103,3 +103,120 @@ pub fn say_all(cpu: &mut Cpu, console: &Console, lines: &[&str]) {
         run_until(cpu, console, 2_000_000_000, |output| output.ends_with("> "));
     }
 }
+
+/// A 64 MB FAT32 card image made with mkfs.vfat. The tests that use it are ignored and already
+/// need the firmware, and they need this tool as well (dosfstools): without it a test fails and
+/// says so, and does not pass having tested nothing. The file lives in the temp directory under
+/// the test's own name.
+pub fn fat32_image(name: &str) -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("cmm2-core-{}-{name}.img", std::process::id()));
+    std::fs::File::create(&path)
+        .and_then(|file| file.set_len(64 << 20))
+        .unwrap();
+    let made = std::process::Command::new("mkfs.vfat")
+        .args(["-F", "32", "-n", "CMM2"])
+        .arg(&path)
+        .output();
+    let image = match made {
+        Ok(output) if output.status.success() => Ok(std::fs::read(&path).unwrap()),
+        Ok(output) => Err(format!(
+            "mkfs.vfat: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )),
+        Err(err) => Err(format!(
+            "this test needs mkfs.vfat (the dosfstools package) to make a card image: {err}"
+        )),
+    };
+    std::fs::remove_file(&path).unwrap();
+    image.unwrap_or_else(|message| panic!("{message}"))
+}
+
+/// A little-endian number of up to four bytes.
+fn le(bytes: &[u8]) -> usize {
+    bytes.iter().rev().fold(0, |n, &b| n << 8 | b as usize)
+}
+
+/// Where things are in a FAT32 image, in bytes.
+struct Fat32 {
+    fat: usize,
+    fat_size: usize,
+    fats: usize,
+    data: usize,
+    cluster_size: usize,
+    root: usize,
+}
+
+impl Fat32 {
+    fn of(image: &[u8]) -> Fat32 {
+        let sector = le(&image[11..13]);
+        let fat = le(&image[14..16]) * sector;
+        let fats = image[16] as usize;
+        let fat_size = le(&image[36..40]) * sector;
+        Fat32 {
+            fat,
+            fat_size,
+            fats,
+            data: fat + fats * fat_size,
+            cluster_size: image[13] as usize * sector,
+            root: le(&image[44..48]),
+        }
+    }
+
+    fn cluster(&self, n: usize) -> std::ops::Range<usize> {
+        let start = self.data + (n - 2) * self.cluster_size;
+        start..start + self.cluster_size
+    }
+
+    fn next(&self, image: &[u8], n: usize) -> usize {
+        le(&image[self.fat + 4 * n..][..4]) & 0x0FFF_FFFF
+    }
+
+    /// The bytes of the chain of clusters that starts at `n`.
+    fn chain(&self, image: &[u8], mut n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while (2..0x0FFF_FFF8).contains(&n) {
+            bytes.extend_from_slice(&image[self.cluster(n)]);
+            n = self.next(image, n);
+        }
+        bytes
+    }
+}
+
+/// The contents of the file `name` (8.3 as stored: eight characters of name and three of
+/// extension, blank padded) in the root directory of a FAT32 image.
+pub fn fat32_file(image: &[u8], name: &[u8; 11]) -> Option<Vec<u8>> {
+    let disk = Fat32::of(image);
+    let root = disk.chain(image, disk.root);
+    let entry = root.chunks(32).find(|entry| entry[..11] == name[..])?;
+    let mut file = disk.chain(image, le(&entry[20..22]) << 16 | le(&entry[26..28]));
+    file.truncate(le(&entry[28..32]));
+    Some(file)
+}
+
+/// Puts a file in the root directory of a FAT32 image. The directory has to have room for it in
+/// its first cluster, and the free clusters are looked for from the first.
+pub fn fat32_add(image: &mut [u8], name: &[u8; 11], bytes: &[u8]) {
+    let disk = Fat32::of(image);
+    let free: Vec<usize> = (2..disk.fat_size / 4)
+        .filter(|&n| disk.next(image, n) == 0)
+        .take(bytes.len().div_ceil(disk.cluster_size))
+        .collect();
+    for (i, part) in bytes.chunks(disk.cluster_size).enumerate() {
+        let next = free.get(i + 1).map_or(0x0FFF_FFFF, |&n| n as u32);
+        for fat in 0..disk.fats {
+            let at = disk.fat + fat * disk.fat_size + 4 * free[i];
+            image[at..at + 4].copy_from_slice(&next.to_le_bytes());
+        }
+        image[disk.cluster(free[i])][..part.len()].copy_from_slice(part);
+    }
+    let entry = image[disk.cluster(disk.root)]
+        .chunks_mut(32)
+        .find(|entry| entry[0] == 0)
+        .expect("room in the directory");
+    let first = (free[0] as u32).to_le_bytes();
+    entry[..11].copy_from_slice(name);
+    entry[11] = 0x20;
+    entry[20..22].copy_from_slice(&first[2..]);
+    entry[26..28].copy_from_slice(&first[..2]);
+    entry[28..32].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+}

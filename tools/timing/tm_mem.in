@@ -1,0 +1,146 @@
+' tm_mem: what each memory costs. It writes to its own arrays, pages 0 and 3 of its own display
+' modes, and a buffer on the stack. See README.md, also for why page 3.
+{include common.in}
+{include csub.in}
+CONST BIG = 262144, MID = 65536, SMALL = 4096
+' an integer is 8 bytes; four more let the start be on a cache line
+DIM INTEGER src(BIG \ 8 + 3), dst(MID \ 8 + 3), tiny(31)
+DIM INTEGER src.at, dst.at, tiny.at, page.at, shown.at, page.size, i
+DIM INTEGER set(8) = (1024, 4096, 8192, 12288, 16384, 24576, 32768, 65536, 262144)
+DIM INTEGER gap(4) = (4, 32, 64, 1024, 4096)
+DIM STRING rd(5) = ("ldrb", "ldrh", "ldr", "ldrd", "ldm8", "vldr64")
+DIM INTEGER rn(5) = ({ldrb}, {ldrh}, {ldr}, {ldrd}, {ldm8}, {vldr64})
+DIM STRING wr(6) = ("strb", "strh", "str", "strd", "stm8", "vstr64", "str_line")
+DIM INTEGER wn(6) = ({strb}, {strh}, {str}, {strd}, {stm8}, {vstr64}, {str_line})
+src.at = (PEEK(VARADDR src()) + 31) AND &HFFFFFFE0
+dst.at = (PEEK(VARADDR dst()) + 31) AND &HFFFFFFE0
+tiny.at = PEEK(VARADDR tiny())
+begin "cycles"
+check.code
+emit "ARRAY,src," + HEX$(src.at, 8)
+emit "ARRAY,dst," + HEX$(dst.at, 8)
+emit "ARRAY,tiny," + HEX$(tiny.at, 8)
+in.mode "1.8"
+in.mode "8.12"
+' most of this memory has not been written since power-on (about 85% of the 256 KB on 7.00.00RC6),
+' and then its check bits are random: if the board stops here, all the rest is on the card
+keep.file
+sram
+finish
+END
+SUB keep.file
+  CLOSE #1
+  OPEN "{program}.csv" FOR APPEND AS #1
+END SUB
+SUB in.mode(m$)
+  LOCAL STRING s$
+  use.mode m$
+  page.at = MM.INFO(PAGE ADDRESS 3)
+  shown.at = MM.INFO(PAGE ADDRESS 0)
+  page.size = MM.HRES * MM.VRES
+  IF m$ = "8.12" THEN page.size = page.size * 2
+  owned = 0
+  own src.at, BIG
+  own dst.at, MID
+  own page.at, page.size
+  own shown.at, page.size
+  s$ = "shown"
+  IF inside(shown.at, page.size, &H24000000, &H80000) THEN s$ = "axi"
+  ' the loops with nothing in them, to take from the others
+  measure "loop_chase", {loop_chase}, "-", src.at, 0, 1024, 32, 32, 0
+  measure "loop_seq", {loop_seq}, "-", src.at, 0, SMALL, 0, 4, 0
+  chase "array", src.at, BIG
+  reads "array", src.at
+  writes "array", src.at
+  chase "page", page.at, BIG
+  reads "page", page.at
+  writes "page", page.at
+  chase s$, shown.at, BIG
+  reads s$, shown.at
+  writes s$, shown.at
+  chase "flash", &H8000000, BIG
+  reads "flash", &H8000000
+  stack.buffer
+  copies
+  whole.page "page", page.at
+  whole.page s$, shown.at
+END SUB
+SUB sram
+  chase "sram", &H30000000, BIG
+  reads "sram", &H30000000
+  IF inside(tiny.at, 256, &H30000000, &H40000) AND (tiny.at AND 31) = 0 THEN
+    own tiny.at, 256
+    FOR i = 0 TO 5
+      write.one i, "sram", tiny.at, 256, 32, 2
+    NEXT
+  ELSE
+    emit "NOTE,the small array is not in SRAM1 or 2 and is not measured"
+  ENDIF
+END SUB
+' every size and stride with at least four loads a walk, in fours as the kernel makes them
+SUB chase(m$, p%, most%)
+  LOCAL INTEGER s, g, n, passes
+  FOR s = 0 TO 8
+    FOR g = 0 TO 4
+      n = set(s) \ gap(g)
+      IF set(s) <= most% AND n >= 4 AND n MOD 4 = 0 THEN
+        passes = MAX(1, 1024 \ n)
+        IF p% <> 0 THEN check.read p%, set(s)
+        measure "chase", {chase}, m$, p%, 0, set(s), gap(g), passes, 1
+      ENDIF
+    NEXT
+  NEXT
+END SUB
+' SMALL is a quarter of the data cache and MID is four times it
+SUB reads(m$, p%)
+  LOCAL INTEGER i
+  FOR i = 0 TO 5
+    read.one i, m$, p%, SMALL, 4
+    read.one i, m$, p%, MID, 1
+  NEXT
+END SUB
+SUB read.one(i%, m$, p%, size%, passes%)
+  IF p% <> 0 THEN check.read p%, size%
+  measure rd(i%), rn(i%), m$, p%, 0, size%, 0, passes%, 1
+END SUB
+' SMALL is read into the cache first, if the memory is cached at all, and MID is not
+SUB writes(m$, p%)
+  LOCAL INTEGER i
+  FOR i = 0 TO 6
+    write.one i, m$, p%, SMALL, 4, 2
+    write.one i, m$, p%, MID, 1, 1
+  NEXT
+END SUB
+SUB write.one(i%, m$, p%, size%, passes%, before%)
+  IF p% <> 0 THEN check.write p%, size%
+  measure wr(i%), wn(i%), m$, p%, 0, size%, 0, passes%, before%
+END SUB
+SUB stack.buffer
+  LOCAL INTEGER i
+  chase "dtcm", 0, 1024
+  FOR i = 0 TO 5
+    read.one i, "dtcm", 0, 1024, 16
+  NEXT
+  FOR i = 0 TO 6
+    write.one i, "dtcm", 0, 1024, 16, 0
+  NEXT
+END SUB
+SUB copies
+  copy.both "array>array", src.at, dst.at
+  copy.both "array>page", src.at, page.at
+  copy.both "page>array", page.at, dst.at
+END SUB
+SUB copy.both(m$, p%, q%)
+  check.read p%, MID
+  check.write q%, MID
+  measure "copy_ldr", {copy_ldr}, m$, p%, q%, MID, 0, 1, 1
+  measure "copy_ldm", {copy_ldm}, m$, p%, q%, MID, 0, 1, 1
+END SUB
+SUB whole.page(m$, p%)
+  write.one 1, m$, p%, page.size, 1, 1
+  write.one 2, m$, p%, page.size, 1, 1
+  write.one 3, m$, p%, page.size, 1, 1
+  write.one 4, m$, p%, page.size, 1, 1
+  read.one 2, m$, p%, page.size, 1
+END SUB
+{csub}

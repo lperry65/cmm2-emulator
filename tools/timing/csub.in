@@ -1,0 +1,43 @@
+' ---- the CSUB: see harness.c for what goes in a() and comes out
+DIM INTEGER a(47)
+DIM INTEGER own.at(7), own.size(7), owned
+SUB show.code
+  emit "CODE," + HEX$(PEEK(CFUNADDR tm), 8)
+END SUB
+' a program that measures has its loops on cache lines only where the code was linked for
+SUB check.code
+  LOCAL INTEGER at
+  at = PEEK(CFUNADDR tm)
+  show.code
+  IF (at AND 31) <> {phase} THEN stop.with "the code is at " + STR$(at AND 31) + " of a cache line, not {phase}: see README.md"
+END SUB
+' what this program may write to
+SUB own(at%, size%)
+  check.ram at%, size%
+  own.at(owned) = at%
+  own.size(owned) = size%
+  owned = owned + 1
+END SUB
+SUB check.write(at%, size%)
+  LOCAL INTEGER i
+  FOR i = 0 TO owned - 1
+    IF inside(at%, size%, own.at(i), own.size(i)) THEN EXIT SUB
+  NEXT
+  stop.with "not mine to write: " + HEX$(at%, 8) + " for " + STR$(size%)
+END SUB
+SUB check.read(at%, size%)
+  IF NOT (size% > 0 AND inside(at%, size%, &H8000000, &H200000)) THEN check.ram at%, size%
+END SUB
+SUB measure(k$, number%, m$, p%, q%, size%, stride%, passes%, before%)
+  a(0) = 1: a(1) = number%: a(2) = p%: a(3) = q%: a(4) = size%
+  a(5) = stride%: a(6) = passes%: a(7) = before%
+  ' the console sends by interrupt: let it finish the lines before, so they are not in the figure
+  PAUSE 40
+  tm a()
+  IF a(15) <> 0 THEN stop.with k$ + " on " + m$ + ": error " + STR$(a(15))
+  lines.out = lines.out + 1
+  LOCAL STRING of.n$, of.2n$
+  of.n$ = STR$(a(9)) + "," + STR$(a(10)) + "," + STR$(a(11))
+  of.2n$ = STR$(a(12)) + "," + STR$(a(13)) + "," + STR$(a(14))
+  emit "RESULT,{program}," + k$ + "," + m$ + "," + STR$(size%) + "," + STR$(stride%) + "," + STR$(a(8)) + "," + of.n$ + "," + of.2n$
+END SUB

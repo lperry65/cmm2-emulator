@@ -1,0 +1,68 @@
+' tm_core: what instructions cost. It writes only to its own array. See README.md.
+{include common.in}
+{include csub.in}
+DIM STRING k
+DIM INTEGER n, turns
+begin "cycles"
+check.code
+use.mode "1.8"
+DO
+  READ k, n, turns
+  IF k = "" THEN EXIT DO
+  measure k, n, "-", 0, 0, 0, 0, turns, 0
+LOOP
+finish
+END
+' the kernel, its number and the turns of the shorter run
+DATA "loop_empty", {loop_empty}, 2000
+DATA "add_dep", {add_dep}, 500
+DATA "add_ind", {add_ind}, 500
+DATA "add_lsl_dep", {add_lsl_dep}, 500
+DATA "add_lsl_ind", {add_lsl_ind}, 500
+DATA "lsl_reg_dep", {lsl_reg_dep}, 500
+DATA "mul_dep", {mul_dep}, 400
+DATA "mul_ind", {mul_ind}, 400
+DATA "mla_dep", {mla_dep}, 400
+DATA "mla_ind", {mla_ind}, 400
+DATA "umull_dep", {umull_dep}, 400
+DATA "umull_ind", {umull_ind}, 400
+DATA "udiv_small", {udiv_small}, 200
+DATA "udiv_large", {udiv_large}, 200
+DATA "b_taken", {b_taken}, 500
+DATA "bcc_taken", {bcc_taken}, 500
+DATA "bcc_not", {bcc_not}, 500
+DATA "bcc_same", {bcc_same}, 1000
+DATA "bcc_alt", {bcc_alt}, 1000
+DATA "bcc_rand", {bcc_rand}, 1000
+DATA "bcc_rand_same", {bcc_rand_same}, 1000
+DATA "call_ret", {call_ret}, 500
+DATA "it_true", {it_true}, 500
+DATA "it_false", {it_false}, 500
+DATA "ldr_use", {ldr_use}, 500
+DATA "ldr_nouse", {ldr_nouse}, 500
+DATA "push_pop", {push_pop}, 300
+DATA "vadd_f64_dep", {vadd_f64_dep}, 200
+DATA "vadd_f64_ind", {vadd_f64_ind}, 200
+DATA "vmul_f64_dep", {vmul_f64_dep}, 200
+DATA "vmul_f64_ind", {vmul_f64_ind}, 200
+DATA "vmla_f64_dep", {vmla_f64_dep}, 200
+DATA "vmla_f64_ind", {vmla_f64_ind}, 200
+DATA "vdiv_f64_dep", {vdiv_f64_dep}, 150
+DATA "vdiv_f64_ind", {vdiv_f64_ind}, 150
+DATA "vsqrt_f64_dep", {vsqrt_f64_dep}, 150
+DATA "vsqrt_f64_ind", {vsqrt_f64_ind}, 150
+DATA "vadd_f32_dep", {vadd_f32_dep}, 200
+DATA "vadd_f32_ind", {vadd_f32_ind}, 200
+DATA "vmul_f32_dep", {vmul_f32_dep}, 200
+DATA "vmul_f32_ind", {vmul_f32_ind}, 200
+DATA "vmla_f32_dep", {vmla_f32_dep}, 200
+DATA "vmla_f32_ind", {vmla_f32_ind}, 200
+DATA "vdiv_f32_dep", {vdiv_f32_dep}, 150
+DATA "vdiv_f32_ind", {vdiv_f32_ind}, 150
+DATA "vsqrt_f32_dep", {vsqrt_f32_dep}, 150
+DATA "vsqrt_f32_ind", {vsqrt_f32_ind}, 150
+DATA "cvt_i32_f64", {cvt_i32_f64}, 300
+DATA "line_8k", {line_8k}, 10
+DATA "line_48k", {line_48k}, 1
+DATA "", 0, 0
+{csub}

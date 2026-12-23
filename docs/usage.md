@@ -30,26 +30,30 @@ cargo test
 Building needs the SDL2 development files (`libsdl2-dev` on Debian and Ubuntu).
 
 Nearly all the ignored tests run the real firmware: they need your copy of the `.bin` and take a
-while. `cargo test --workspace -- --ignored --list` counts 79 of them (counted on 2026-11-25 from
-that listing, which needs no firmware; counting `#[ignore` lines gives the same 79): 46 in
-`cmm2-core` (45 in the nine files of `crates/cmm2-core/tests/`, and a display speed test in
-`display/tests.rs`), 32 in `cmm2-emulator` (6 in `tests/real_firmware.rs`, 6 in
-`tests/board_burn.rs` and 20 in the tests of `keys.rs` and `usb_keys.rs`), and one in
-`zmu_cortex_m`. Two of the 79 do not use the firmware: the display speed test, which times the
-compositing, and the `zmu_cortex_m` one, a decode dump run by hand with `ZMU_DUMP_IMAGE` and
-`ZMU_DUMP_OUT`.
+while. `cargo test --workspace -- --ignored --list` counts 95 of them (counted on 2026-12-22 from
+that listing, which needs no firmware): 49 in `cmm2-core` (48 in the ten files of
+`crates/cmm2-core/tests/` that have any, and a display speed test in `display/tests.rs`), 32 in
+`cmm2-emulator` (6 in `tests/real_firmware.rs`, 6 in `tests/board_burn.rs` and 20 in the tests of
+`keys.rs` and `usb_keys.rs`), 13 in `cmm2-jit`, and one in `zmu_cortex_m`. Five of the 95 do not use
+the firmware: the display speed test, which times the compositing; one in `usb_keys.rs` that
+prints how often the keys differ from a 1 ms keyboard; the two measurements in
+`crates/cmm2-jit/tests/lockstep.rs`; and the `zmu_cortex_m` one, a decode dump run by hand with
+`ZMU_DUMP_IMAGE` and `ZMU_DUMP_OUT`.
 
 To run the others, point `CMM2_FIRMWARE` at the 7.00.00b5 `.bin` and `CMM2_FIRMWARE_RC6` at the
-7.00.00RC6 `.bin`. Both have to be set, because four of them read the RC6 image and panic
+7.00.00RC6 `.bin`. Both have to be set, because nine of them read the RC6 image and panic
 without it:
 
-- `real_firmware_rc6_is_a_known_profile` in `crates/cmm2-core/tests/boot.rs`
+- `real_firmware_rc6_is_a_known_profile` and `real_firmware_settles_in_the_idle_loop` in
+  `crates/cmm2-core/tests/boot.rs`, the second of which wants both images
+- `real_firmware_rc6_runs_the_timing_programs` in `crates/cmm2-core/tests/timing_programs.rs`
 - `real_firmware_rc6_keeps_its_settings_in_the_flash_file` in
   `crates/cmm2-emulator/tests/real_firmware.rs`
 - `real_rc6_settings_are_the_v2_format_after_two_saves` in
   `crates/cmm2-emulator/tests/board_burn.rs`
 - `a_board_burned_with_another_release_names_both_hashes_and_refuses_the_settings` in the
-  same file, the one that wants both images
+  same file, which wants both images
+- the three in `crates/cmm2-jit/tests/firmware.rs` with `rc6` in their names
 
 A release build is a good deal faster:
 
@@ -58,6 +62,11 @@ CMM2_FIRMWARE=/path/to/CMM2_MMBasic_7.00.00b5.bin \
 CMM2_FIRMWARE_RC6=/path/to/CMM2_MMBasic_7.00.00RC6.bin \
     cargo test --workspace --release -- --ignored
 ```
+
+The timing programs in `tools/timing/` measure what instructions, memory and BASIC cost, on the
+board and in the emulator; the [README](../tools/timing/README.md) there says how to run and
+compare them. Set `CMM2_TIMING_RESULTS` to a folder and the two tests of `timing_programs.rs` leave
+the emulator's result files there.
 
 ## The board
 
