@@ -62,17 +62,15 @@ fn build_memory(irqs: &Irqs, rng_seed: Option<u64>) -> MemoryMap {
     memory
         .map_peripheral(RCC_BASE, RCC_SIZE, Box::new(rcc))
         .expect("RCC window is clear of RAM");
+    let ltdc = Ltdc::new(
+        memory.clock(),
+        memory.display(),
+        irqs.clone(),
+        pixel_clock,
+        data_side.display_reads(),
+    );
     memory
-        .map_peripheral(
-            LTDC_BASE,
-            LTDC_SIZE,
-            Box::new(Ltdc::new(
-                memory.clock(),
-                memory.display(),
-                irqs.clone(),
-                pixel_clock,
-            )),
-        )
+        .map_peripheral(LTDC_BASE, LTDC_SIZE, Box::new(ltdc))
         .expect("LTDC window is clear of RAM");
     memory
         .map_peripheral(

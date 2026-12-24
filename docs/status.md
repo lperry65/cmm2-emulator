@@ -224,7 +224,22 @@ Values never change, only time. The code is in
 `crates/cmm2-core/src/data_side.rs`, and its tests compare the model, fed at the board's own pace,
 with what `tools/timing` measured on the board, row by row, naming the rows that stay out. Not
 among those rows: the loops and the DTCM, the copies from one block to another, blocks of 4 KB
-and less, the loads of AXI RAM, the shown page, and in `MODE 8,12` all but the SRAM.
+and less, the loads of AXI RAM, and in `MODE 8,12` the whole pages, and the loads by their size
+and the chases of the shown page.
+
+The display takes its share of the SDRAM (`data_side/display_bursts.rs`). From the registers of the
+LTDC, each layer in the SDRAM asks for a burst of 128 bytes each time it has shown as much, in the
+lines of its window. RM0433 gives only the size of the FIFO and of the burst; that a layer asks as
+soon as a burst fits, that both ask at the same moment, that layer 1 goes first then, and that the
+core's turn is one access are choices here, which the manual does not say. A burst keeps the memory
+busy and can close the row the core had open, and the two take turns when both wait, as the AXI
+interconnect does with masters of equal priority. No figure of the board's goes into it. Its share
+is compared with the board in `MODE 8,12` only. There, on blocks of 64 KB and more, plain stores
+come out 2 to 4% quicker than on the board, stores of one word a line 6 to 11% quicker, chases that
+miss at strides of 32 bytes and more 6 to 14% quicker, and the chases of 256 KB at a stride of 4
+bytes 15 to 20% slower; the loads of the array and the page by their size lie between 11% quicker
+and 2% slower, and the shown page's `ldr` is 9% quicker. In `MODE 1,8` the layer is in the AXI RAM,
+whose figures are the board's own with the display at work, so nothing is added there.
 
 The whole programs do not agree with the board yet, because the instructions' own costs are still
 flat. Not modelled:
@@ -233,11 +248,22 @@ flat. Not modelled:
 - lines that the core fetches ahead on a wrong guess (most likely a load begun past the end of a
   loop, which I have not proved); without them a block that fits in the cache can miss for longer
   than on the board;
-- the display's share of the SDRAM, which in `MODE 8,12` makes the board's memory about twice as
-  slow as here;
+- the display's FIFOs: a layer reads ahead of the picture by what its FIFO holds, and fills it
+  before a frame, where here a burst reads what has just been shown;
+- a burst that is asked for and still waits for the memory when what the display reads changes
+  (a new address, a new mode or a new pixel clock): it is dropped, where the controller would
+  finish it;
+- a change of the SDRAM's settings or of its clock: it counts from the next access on, also for
+  the bursts that were due before it;
 - exception stacking and unstacking, the lazy saving of the floating-point registers and the
   vector reads, which wait for nothing;
-- DMA, and `DSB` waiting for the stores still on their way;
+- memories that work at the same time: the bus here does what it was given in order, so work
+  for one memory waits for the work before it on another (a load from the AXI RAM behind a store
+  to the SDRAM), and with the display that wait is longer;
+- stores out of the order of their addresses: each is charged as a write of its own. The
+  firmware copies a page so, and on RC6 that comes out 28% slower than on the board in `MODE 1,8`
+  and 16% slower in `MODE 8,12`;
+- DMA other than the display's reads, and `DSB` waiting for the stores still on their way;
 - a load on its own from the AXI RAM, which costs more than one in a stream;
 - the way from the core to the SDRAM and back, for a load that is not cached;
 - SRAM4, the backup RAM, and SRAM or flash that is not cached, which cost nothing; SRAM3 is given

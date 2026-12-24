@@ -3,7 +3,7 @@
 use super::format::{Argb, Format, div255};
 use super::{
     Active, BF1_CONSTANT, BF1_PIXEL_TIMES_CONSTANT, BF2_CONSTANT, BF2_PIXEL_TIMES_CONSTANT, COLKEN,
-    FrameError, LEN, Layer,
+    Fetched, FrameError, LEN, Layer, fetched_bytes, pitch,
 };
 
 /// How a layer is blended with what is below it: BC = BF1 x C + BF2 x Cs, where each factor is
@@ -115,9 +115,6 @@ fn blend_line(
     }
 }
 
-/// CFBLL is the number of bytes in a line, plus 7 (RM0433 32.7.23, p. 1229). The F4 and F7 had 3.
-const CFBLL_EXTRA: usize = 7;
-
 /// The layer's default colour, ARGB in DCCR.
 fn default_colour(layer: &Layer) -> Argb {
     Argb {
@@ -164,28 +161,23 @@ pub(super) fn composite<'a>(
     let window = active.window(layer);
     // What of the window is in the active area, and the part of it before the active area that is
     // fetched but not shown.
-    let (width, height) = (active.width as i64, active.height as i64);
-    let x0 = window.left.clamp(0, width);
-    let x1 = window.right.clamp(x0, width);
-    let y0 = window.top.clamp(0, height);
-    // Only CFBLNR lines of the window are fetched.
-    let lines_end = window
-        .bottom
-        .min(window.top + i64::from(layer.cfblnr & 0x7FF));
-    let y1 = lines_end.clamp(y0, height);
-    let skip_bytes = ((x0 - window.left).max(0) as usize) * bytes_per_pixel;
-    let skip_lines = (y0 - window.top).max(0) as u32;
-    let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
+    let Fetched {
+        x0,
+        x1,
+        y0,
+        y1,
+        skip_bytes,
+        skip_lines,
+    } = active.fetched(layer, bytes_per_pixel);
     let line_bytes = (x1 - x0) * bytes_per_pixel;
     let window_bytes = (window.right - window.left).max(0) as usize * bytes_per_pixel;
-    let fetched = (layer.cfblr as usize & 0x1FFF).saturating_sub(CFBLL_EXTRA);
     let fetches = x1 > x0 && y1 > y0;
-    if fetches && window_bytes > fetched {
+    if fetches && window_bytes > fetched_bytes(layer) {
         return Err(FrameError::Unsupported(
             "window wider than the fetched line",
         ));
     }
-    let pitch = layer.cfblr >> 16 & 0x1FFF;
+    let pitch = pitch(layer);
     // The blend for each alpha a pixel can have, so no pixel has to work its factors out.
     let mixes: [Mix; 256] = std::array::from_fn(|alpha| blending.mix(alpha as u8));
     let default_mix = mixes[usize::from(default.alpha)];

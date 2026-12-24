@@ -45,16 +45,24 @@
 //! never raised. CDSR and CPSR, the position the controller is at, are plain stored registers:
 //! the firmware does not read them.
 //!
+//! What the controller reads from memory costs the core time on the SDRAM. The data side works
+//! that out from what `publish` tells it: the frame as it runs, and each layer's window and
+//! frame buffer (see `ltdc/reads.rs`).
+//!
 //! The interrupt line is a level on the real chip, but `Irqs` is edge like, so the line is raised
 //! when a flag is set that is enabled, and when an enable is written for a flag that is set.
 
-use crate::clock::{CORE_HZ, Clock};
+use crate::clock::Clock;
+use crate::data_side::DisplayReads;
 use crate::display::{CACR_RESET, Display, Layer, Scanout};
 use crate::irq::Irqs;
 use crate::peripheral::{ResetCause, StubRegisters};
 use crate::rcc::PixelClock;
 use crate::registers::{Registers, WordAccess};
 use crate::svd::Svd;
+
+mod reads;
+pub(crate) use reads::{LayerReads, Reads, Running};
 
 pub const LTDC_BASE: u32 = 0x5000_1000;
 pub const LTDC_SIZE: u32 = 0x1000;
@@ -119,6 +127,7 @@ pub struct LtdcRegisters {
     irqs: Irqs,
     display: Display,
     pixel_clock: PixelClock,
+    reads: DisplayReads,
     isr: u32,
     frame_start: Option<u64>,
     anchor_pixel: u64,
@@ -135,16 +144,6 @@ fn layer_register(offset: u32) -> Option<(usize, u32)> {
     let from_layer_1 = offset.checked_sub(LAYER_CR)?;
     let layer = (from_layer_1 / LAYER_STRIDE) as usize;
     (layer < LAYERS).then_some((layer, from_layer_1 % LAYER_STRIDE))
-}
-
-/// The pixels drawn in `cycles` core cycles at `hz`, whole ones.
-fn cycles_to_pixels(cycles: u64, hz: u64) -> u64 {
-    (u128::from(cycles) * u128::from(hz) / u128::from(CORE_HZ)) as u64
-}
-
-/// The first whole cycle at which `pixels` pixels have been drawn, at `hz`.
-fn pixels_to_cycles(pixels: u64, hz: u64) -> u64 {
-    (u128::from(pixels) * u128::from(CORE_HZ)).div_ceil(u128::from(hz)) as u64
 }
 
 /// The registers of a layer's block that are shadowed: all but CLUTWR (RM0433 32.4.1, p. 1208).
@@ -178,17 +177,30 @@ impl LtdcRegisters {
     /// The pixel the frame is at, counted from the start of the frame it was enabled in, at core
     /// cycle `cycle`. While the pixel clock is stopped the counters stay where they were.
     fn pixel_at(&self, cycle: u64) -> u64 {
-        match self.frame_start {
-            Some(start) => {
-                self.anchor_pixel + cycles_to_pixels(cycle.saturating_sub(start), self.pixel_hz)
-            }
+        match self.running() {
+            Some(running) => running.pixel_at(cycle),
             None => self.anchor_pixel,
         }
     }
 
-    /// The core cycle at which the frame gets to `pixel`, for a frame that is running.
-    fn cycle_of(&self, start: u64, pixel: u64) -> u64 {
-        start + pixels_to_cycles(pixel.saturating_sub(self.anchor_pixel), self.pixel_hz)
+    /// The frame as it runs, or `None` while it does not.
+    fn running(&self) -> Option<Running> {
+        self.frame_start.map(|cycle| Running {
+            cycle,
+            pixel: self.anchor_pixel,
+            hz: self.pixel_hz,
+        })
+    }
+
+    /// Tells the data side what is read and when, after anything that can change it.
+    fn publish(&mut self) {
+        let (width, height) = self.total_size();
+        self.reads.tell(Reads {
+            running: self.running(),
+            width,
+            height,
+            layers: self.display.layer_reads(),
+        });
     }
 
     /// The first pixel from `from` on that is the start of `line`, in this frame or a later
@@ -251,6 +263,7 @@ impl LtdcRegisters {
         self.frame_start = (enabled && self.pixel_hz != 0).then_some(at);
         self.anchor_pixel = position;
         self.arm_from(position);
+        self.publish();
     }
 
     fn catch_up(&mut self) {
@@ -310,13 +323,13 @@ impl LtdcRegisters {
     // but which no display could show, would otherwise have a wake for every instruction. The
     // flags are worked out as they are read, so this only delays the interrupt.
     fn schedule(&mut self) {
-        let Some(start) = self.frame_start else {
+        let Some(running) = self.running() else {
             return;
         };
         let soonest = self.clock.now() + MIN_WAKE_GAP;
         let line = self.next_line.filter(|_| self.stored.read(IER) & LIF != 0);
         for due in line.into_iter().chain(self.next_blank) {
-            self.clock.wake_at(self.cycle_of(start, due).max(soonest));
+            self.clock.wake_at(running.cycle_of(due).max(soonest));
         }
     }
 
@@ -351,6 +364,7 @@ impl LtdcRegisters {
             }
         });
         self.display.update(|s| s.layers = layers);
+        self.publish();
         self.isr |= RRIF;
         self.raise_if_enabled();
     }
@@ -385,6 +399,7 @@ impl Registers for LtdcRegisters {
             TWCR | LIPCR => {
                 self.stored.write(offset, value, mask);
                 self.arm();
+                self.publish();
             }
             IER => {
                 self.stored.write(offset, value, mask & FLAGS);
@@ -405,6 +420,7 @@ impl Registers for LtdcRegisters {
                 });
                 // The blank is the line after the active area.
                 self.arm();
+                self.publish();
             }
             ICR => self.isr &= !(value & mask & FLAGS),
             SRCR => {
@@ -440,6 +456,7 @@ impl Registers for LtdcRegisters {
         self.flagged_until = 0;
         self.reload_pending = false;
         self.next_blank = None;
+        self.publish();
     }
 
     fn tick(&mut self) {
@@ -451,7 +468,13 @@ impl Registers for LtdcRegisters {
 pub type Ltdc = WordAccess<LtdcRegisters>;
 
 impl Ltdc {
-    pub(crate) fn new(clock: Clock, display: Display, irqs: Irqs, pixel_clock: PixelClock) -> Ltdc {
+    pub(crate) fn new(
+        clock: Clock,
+        display: Display,
+        irqs: Irqs,
+        pixel_clock: PixelClock,
+        reads: DisplayReads,
+    ) -> Ltdc {
         let pixel_hz = pixel_clock.hz();
         let (stored, active) = reset_values();
         WordAccess::wrap(LtdcRegisters {
@@ -461,6 +484,7 @@ impl Ltdc {
             irqs,
             display,
             pixel_clock,
+            reads,
             isr: 0,
             frame_start: None,
             anchor_pixel: 0,

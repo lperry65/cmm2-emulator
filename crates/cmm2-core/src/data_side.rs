@@ -4,10 +4,20 @@
 //! The protection table says which addresses are cached (`attributes`), the data cache's tags
 //! which loads hit (`cache`), and `costs` what the memory and the one bus to it take. The core's
 //! own memories (ITCM, DTCM) and the peripherals cost nothing.
+//!
+//! The SDRAM has a second user, the display (`display_bursts`). It is busy until a time of its
+//! own, apart from the core's bus, so a burst of the display is not on that bus. But the bus
+//! does the core's work in order: what comes after an access to the SDRAM that waits for a burst
+//! waits with it, whatever memory it is for. The bursts that can start before an access of the
+//! core's go first, and when the two both wait for the memory, the one that had it less recently
+//! goes first (RM0433, AXI interconnect, "Quality of service": equal priorities, least recently
+//! used; the firmware leaves them alone). The bursts are worked out only when the core comes to
+//! the SDRAM or the LTDC changes what it reads.
 
 mod attributes;
 mod cache;
 mod costs;
+mod display_bursts;
 mod registers;
 
 use std::cell::RefCell;
@@ -15,10 +25,13 @@ use std::rc::Rc;
 
 use crate::clock::Clock;
 use crate::firmware::{FLASH_BASE, FLASH_SIZE};
+use crate::ltdc::Reads;
 use crate::rcc::FmcClock;
 use attributes::{Memory, Mpu};
 use cache::{Cache, LINE};
-use costs::{Bus, Fetch, Sdram, SdramRegisters};
+use costs::{Bus, Fetch, MILLI, Sdram, SdramRegisters};
+pub(crate) use display_bursts::DisplayReads;
+use display_bursts::{Burst, Bursts};
 pub(crate) use registers::{SdramController, SystemControl};
 
 /// The FMC's SDRAM controller registers, SDCR1 to SDRTR (RM0433 22.9.6).
@@ -155,6 +168,11 @@ struct State {
     store_end: Option<u32>,
     /// The address after the last load that went to memory.
     load_end: Option<u32>,
+    bursts: Bursts,
+    /// When the SDRAM is done with what it was given, by the core or by the display.
+    memory_free: u64,
+    /// Whether the display had the SDRAM more recently than the core.
+    display_went_last: bool,
 }
 
 /// A handle to the data side; clones share it. The memory map owns it.
@@ -175,6 +193,9 @@ impl DataSide {
             rows: [None; 4],
             store_end: None,
             load_end: None,
+            bursts: Bursts::default(),
+            memory_free: 0,
+            display_went_last: false,
         })))
     }
 
@@ -182,6 +203,29 @@ impl DataSide {
     #[cfg(test)]
     fn set_clock(&self, clock: Clock) {
         self.0.borrow_mut().clock = clock;
+    }
+
+    /// The handle by which the LTDC tells what it reads, for the display's share of the SDRAM.
+    pub(crate) fn display_reads(&self) -> DisplayReads {
+        DisplayReads::to(self.clone())
+    }
+
+    /// What the LTDC reads changes now: the bursts that start before now are of what it read
+    /// until then. One that was asked for before now and still waits for the memory is dropped.
+    fn display_changed(&self, reads: Reads) {
+        let mut state = self.0.borrow_mut();
+        if reads != state.bursts.told() {
+            let at = state.clock.now() * MILLI;
+            state.run_bursts(at);
+            state.bursts.change(reads, at);
+        }
+    }
+
+    /// Catches up with the display's bursts that start before cycle `now`, with no access of the
+    /// core's.
+    #[cfg(test)]
+    fn catch_up(&self, now: u64) {
+        self.0.borrow_mut().run_bursts(now * MILLI);
     }
 
     pub(crate) fn set_fmc_clock(&self, fmc_clock: FmcClock) {
@@ -241,8 +285,12 @@ impl DataSide {
         if let Some(line) = cleaned {
             // the core goes on; a full store buffer holds up the next access that needs room in
             // it, a store or a load that pushes a dirty line out
-            if let Some(cost) = state.write_back_cost(line) {
-                state.bus.put(now, cost, line);
+            if let Some(target) = Target::of(line) {
+                state.on_memory(target, now, |state| {
+                    if let Some(cost) = state.write_back_cost(line) {
+                        state.bus.put(now, cost, line);
+                    }
+                });
             }
         }
     }
@@ -286,10 +334,66 @@ impl DataSide {
         state.rows = [None; 4];
         state.store_end = None;
         state.load_end = None;
+        state.bursts = Bursts::default();
+        state.memory_free = 0;
+        state.display_went_last = false;
     }
 }
 
 impl State {
+    /// Does `work`, the core's, on `target` at cycle `now`. For the SDRAM the bursts of the
+    /// display that go first are done before, so that the rows are as they leave them, and the
+    /// bus is held until the memory is the core's.
+    fn on_memory<T>(&mut self, target: Target, now: u64, work: impl FnOnce(&mut State) -> T) -> T {
+        if target != Target::Sdram {
+            return work(self);
+        }
+        let start = self.turn(self.bus.ready(now));
+        self.bus.hold(start);
+        let done = work(self);
+        self.memory_free = self.bus.free();
+        done
+    }
+
+    /// Gives the memory to the display for its bursts that go before an access of the core's
+    /// that is ready at time `ready`, and gives when that access starts.
+    fn turn(&mut self, ready: u64) -> u64 {
+        self.bursts.skip_to(ready.max(self.memory_free));
+        while let Some(burst) = self.bursts.next() {
+            let start = ready.max(self.memory_free);
+            let its_start = burst.at.max(self.memory_free);
+            // when both wait for it, they take turns
+            if its_start > start || its_start == start && self.display_went_last {
+                break;
+            }
+            self.burst(burst);
+        }
+        self.display_went_last = false;
+        ready.max(self.memory_free)
+    }
+
+    /// Does the bursts that start before time `until`.
+    fn run_bursts(&mut self, until: u64) {
+        self.bursts.skip_to(until);
+        while let Some(burst) = self.bursts.next()
+            && burst.at.max(self.memory_free) < until
+        {
+            self.burst(burst);
+        }
+    }
+
+    /// A burst of the display. It opens the rows it reads, and no access of the core's goes on in
+    /// a burst after it.
+    fn burst(&mut self, burst: Burst) {
+        let cost = self.sdram_time(burst.address, burst.bytes, |sdram| sdram.read(burst.bytes));
+        self.memory_free = burst.at.max(self.memory_free) + cost;
+        self.display_went_last = true;
+        let on_the_sdram = |&mut end: &mut u32| Target::of(end - 1) == Some(Target::Sdram);
+        self.store_end.take_if(on_the_sdram);
+        self.load_end.take_if(on_the_sdram);
+        self.bursts.take();
+    }
+
     fn access(&mut self, access: Access, now: u64) -> u32 {
         let memory = if self.cache_on {
             self.mpu.memory(access.address)
@@ -339,9 +443,11 @@ impl State {
         if self.cache.hit(address, false) {
             return self.bus.arrived(now, address, bytes);
         }
-        let fetch = self.line_fetch(target, address);
         let victim = self.cache.fill(address, false);
-        let mut wait = self.bus.fetch(now, fetch, address);
+        let mut wait = self.on_memory(target, now, |state| {
+            let fetch = state.line_fetch(target, address);
+            state.bus.fetch(now, fetch, address)
+        });
         if let Some(line) = victim {
             wait += self.write_back(now + u64::from(wait), line);
         }
@@ -367,9 +473,13 @@ impl State {
             return self.store(access, now);
         }
         // the line is fetched behind the store, which the core does not wait for
-        let fetch = self.line_fetch(access.target, address);
         let victim = self.cache.fill(address, true);
-        let mut wait = self.bus.post_fetch(now, fetch, address);
+        let mut wait = self.bus.make_room(now, address);
+        let room = now + u64::from(wait);
+        wait += self.on_memory(access.target, room, |state| {
+            let fetch = state.line_fetch(access.target, address);
+            state.bus.post_fetch(room, fetch, address)
+        });
         if let Some(line) = victim {
             wait += self.write_back(now + u64::from(wait), line);
         }
@@ -379,17 +489,22 @@ impl State {
     /// Writes a dirty line to its memory behind the core's back, for an access that waits for
     /// room in the store buffer.
     fn write_back(&mut self, now: u64, line: u32) -> u32 {
-        match self.write_back_cost(line) {
-            Some(cost) => self.bus.post(now, cost, line),
+        let Some(target) = Target::of(line).filter(|&target| target != Target::Flash) else {
+            return 0;
+        };
+        let wait = self.bus.make_room(now, line);
+        let room = now + u64::from(wait);
+        wait + self.on_memory(target, room, |state| match state.write_back_cost(line) {
+            Some(cost) => state.bus.post(room, cost, line),
             None => 0,
-        }
+        })
     }
 
     /// What writing a dirty line to its memory takes on the bus, or `None` for a memory that
     /// takes no writes.
     fn write_back_cost(&mut self, line: u32) -> Option<u64> {
         let cost = match Target::of(line) {
-            Some(Target::Sdram) => self.sdram_time(line, |sdram| sdram.write(LINE, false)),
+            Some(Target::Sdram) => self.sdram_time(line, LINE, |sdram| sdram.write(LINE, false)),
             Some(Target::Axi) => AXI_STORE_LINE,
             // no figure: the time the memory is busy with one read
             Some(Target::Sram) => SRAM_SERVICE,
@@ -410,7 +525,9 @@ impl State {
             Target::Sram => fetch(SRAM_FIRST, SRAM_PART, SRAM_SERVICE),
             Target::Axi => fetch(AXI_LINE - 3 * AXI_PART, AXI_PART, AXI_LINE),
             Target::Sdram => {
-                let service = self.sdram_time(address, |sdram| sdram.read(LINE));
+                // the whole line, which is in one row, wherever in it the word asked for is
+                let line = address & !(LINE - 1);
+                let service = self.sdram_time(line, LINE, |sdram| sdram.read(LINE));
                 // no SDRAM clock, no memory
                 let Some(sdram) = self.sdram.1 else {
                     return fetch(0, 0, 0);
@@ -427,6 +544,12 @@ impl State {
 
     /// A load that goes to memory, past the cache.
     fn load(&mut self, access: Access, now: u64) -> u32 {
+        self.on_memory(access.target, now, |state| {
+            state.load_from_memory(access, now)
+        })
+    }
+
+    fn load_from_memory(&mut self, access: Access, now: u64) -> u32 {
         let Access {
             target,
             address,
@@ -443,7 +566,7 @@ impl State {
                 2 => AXI_LOAD_HALF,
                 _ => AXI_LOAD,
             },
-            Target::Sdram => self.sdram_time(address, |sdram| {
+            Target::Sdram => self.sdram_time(address, bytes, |sdram| {
                 if goes_on {
                     sdram.read_on(bytes)
                 } else {
@@ -460,6 +583,19 @@ impl State {
     /// A store that goes to memory. The core waits only if the store buffer is full.
     fn store(&mut self, access: Access, now: u64) -> u32 {
         let Access {
+            target, address, ..
+        } = access;
+        // no figure for SRAM that is not cached, and the flash is programmed by its controller
+        if matches!(target, Target::Flash | Target::Sram) {
+            return 0;
+        }
+        let wait = self.bus.make_room(now, address);
+        let room = now + u64::from(wait);
+        wait + self.on_memory(target, room, |state| state.store_to_memory(access, room))
+    }
+
+    fn store_to_memory(&mut self, access: Access, now: u64) -> u32 {
+        let Access {
             target,
             address,
             bytes,
@@ -469,18 +605,17 @@ impl State {
         let cost = match target {
             Target::Axi if goes_on => AXI_STORE_LINE * u64::from(bytes) / u64::from(LINE),
             Target::Axi => AXI_STORE_ALONE,
-            Target::Sdram => self.sdram_time(address, |sdram| sdram.write(bytes, goes_on)),
-            // no figure for SRAM that is not cached, and the flash is programmed by its
-            // controller
+            Target::Sdram => self.sdram_time(address, bytes, |sdram| sdram.write(bytes, goes_on)),
             Target::Flash | Target::Sram => return 0,
         };
         self.store_end = Some(address.wrapping_add(bytes));
         self.bus.post(now, cost, address)
     }
 
-    /// The time `access` takes of the SDRAM at `address`, with the change of row if the bank has
-    /// another one open. Nothing while the controller has no clock.
-    fn sdram_time(&mut self, address: u32, access: impl Fn(&Sdram) -> u64) -> u64 {
+    /// The time `access`, of `bytes` at `address`, takes of the SDRAM: with a change of row for
+    /// the row of its first byte and for that of its last, each if its bank has another one
+    /// open. Nothing while the controller has no clock.
+    fn sdram_time(&mut self, address: u32, bytes: u32, access: impl Fn(&Sdram) -> u64) -> u64 {
         let hz = self.fmc_clock.hz();
         if self.sdram.0 != hz || self.sdram.1.is_none() {
             self.sdram = (hz, Sdram::new(&self.sdram_registers, hz));
@@ -488,14 +623,22 @@ impl State {
         let Some(sdram) = self.sdram.1 else {
             return 0;
         };
-        let (bank, row) = sdram.bank_and_row(address);
-        let other = self.rows[bank].replace(row) != Some(row);
-        access(&sdram) + if other { sdram.row_change() } else { 0 }
+        let changes: u64 = [address, address.wrapping_add(bytes - 1)]
+            .into_iter()
+            .map(|byte| {
+                let (bank, row) = sdram.bank_and_row(byte);
+                let other = self.rows[bank].replace(row) != Some(row);
+                if other { sdram.row_change() } else { 0 }
+            })
+            .sum();
+        access(&sdram) + changes
     }
 }
 
 #[cfg(test)]
 mod board_tests;
+#[cfg(test)]
+mod display_tests;
 #[cfg(test)]
 mod registers_tests;
 #[cfg(test)]

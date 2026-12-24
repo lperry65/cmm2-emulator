@@ -1,11 +1,11 @@
 use super::attributes::{MPU_CTRL, MPU_RASR, MPU_RBAR, MPU_RNR, MPU_TYPE};
 use super::*;
 
-const SDRAM: u32 = 0xD000_0000;
-const AXI: u32 = 0x2400_0000;
+pub(super) const SDRAM: u32 = 0xD000_0000;
+pub(super) const AXI: u32 = 0x2400_0000;
 const SRAM: u32 = 0x3000_0000;
-const FLASH: u32 = 0x0800_0000;
-const CCR_DC: u32 = 1 << 16;
+pub(super) const FLASH: u32 = 0x0800_0000;
+pub(super) const CCR_DC: u32 = 1 << 16;
 
 /// A data side set up as 7.00.00RC6 sets the chip up: the SDRAM controller and its clock, the
 /// SDRAM write-back without write-allocate, the AXI RAM shared, and the data cache on.
@@ -19,7 +19,7 @@ pub(super) fn rc6() -> DataSide {
 }
 
 /// The writes of the registers and CCR that set the chip up so.
-fn set_up(data: &DataSide) {
+pub(super) fn set_up(data: &DataSide) {
     for (offset, value) in [
         (0x00, 0x3AD0),
         (0x04, 0x1D9),

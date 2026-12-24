@@ -91,3 +91,43 @@ fn a_reset_of_the_board_resets_the_data_side() {
     set_up(&mut memory);
     assert!(load(&memory, 2000) > 0);
 }
+
+#[test]
+fn what_the_ltdc_of_the_board_reads_takes_its_share_of_the_sdram() {
+    // MODE 8,12's layer, at the pixel clock the RCC is set to, and a load when its first burst is
+    // asked for
+    let wait = |enabled: u32| {
+        let mut memory = board();
+        set_up(&mut memory);
+        memory.data_side().set_ccr(0);
+        for (address, value) in [
+            (0x5802_4428, 0x0010_1012), // RCC_PLLCKSELR
+            (0x5802_4440, 0x2020_4067), // RCC_PLL3DIVR
+            (0x5802_442C, 0x013F_0CDD), // RCC_PLLCFGR
+            (0x5802_4400, 0x1501_1001), // RCC_CR
+            (0x5000_100C, 0x008F_0022), // LTDC_BPCR
+            (0x5000_1010, 0x030F_0202), // LTDC_AWCR
+            (0x5000_1014, 0x031F_020C), // LTDC_TWCR
+            (0x5000_1088, 0x030F_0090), // LTDC_L1WHPCR
+            (0x5000_108C, 0x0202_0023), // LTDC_L1WVPCR
+            (0x5000_1094, 4),           // LTDC_L1PFCR
+            (0x5000_10AC, SDRAM),       // LTDC_L1CFBAR
+            (0x5000_10B0, 0x0500_0507), // LTDC_L1CFBLR
+            (0x5000_10B4, 480),         // LTDC_L1CFBLNR
+            (0x5000_1084, 1),           // LTDC_L1CR
+            (0x5000_1024, 1),           // LTDC_SRCR: IMR
+            (0x5000_1018, enabled),     // LTDC_GCR
+        ] {
+            memory.write32(address, value);
+        }
+        // line 35 of 800 pixels and 144 and 64 more, at 480 MHz / 25,212,121 Hz a pixel
+        let first = (28_208_u64 * 480_000_000).div_ceil(25_212_121);
+        // another row of the layer's bank
+        memory
+            .data_side()
+            .access(SDRAM + 0x20_0000, 4, false, first, 0)
+    };
+    // the burst, 272.027 and a row change, and then the load's own row and word
+    assert_eq!(wait(0), 38);
+    assert_eq!(wait(1), 326);
+}

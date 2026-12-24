@@ -11,8 +11,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use cmm2_core::{
-    Console, Cpu, DTCM_BASE, DTCM_SIZE, FLASH_BASE, FLASH_SIZE, Firmware, Irqs, REGIONS, Stop,
-    cmm2_memory_with_rng_seed,
+    CORE_HZ, Console, Cpu, DTCM_BASE, DTCM_SIZE, FLASH_BASE, FLASH_SIZE, Firmware, Irqs, REGIONS,
+    Stop, cmm2_memory_with_rng_seed,
 };
 use common::*;
 
@@ -447,6 +447,122 @@ const MISSED: (f64, f64) = (0.5, 1.25);
 /// all through and the run of N hit all through.
 const MAY_BE_HELD: (i64, i64) = (-1, 2);
 
+/// MODE 8,12's pixel clock, as each firmware sets it.
+const RC6_PIXEL_HZ: i64 = 25_212_121;
+const B5_PIXEL_HZ: i64 = 31_384_615;
+
+fn pixel_hz(version: &str) -> i64 {
+    if version == "7.000056" {
+        RC6_PIXEL_HZ
+    } else {
+        B5_PIXEL_HZ
+    }
+}
+
+/// What the display of MODE 8,12 can add to what a run waits for the SDRAM, where the run takes
+/// `cycles` with no display. It asks for two bursts of 128 bytes, one a layer, each time 64
+/// pixels have been shown, which at `pixel_hz` is 1,219 cycles for RC6 and 979 for b5. A burst
+/// takes the memory 272 cycles and the change to its row 16, and the core pays 16 for its own row
+/// after them: 592 of each such stretch, so a time grows by at most 592 / (stretch - 592) of
+/// itself, and two such pairs more at the ends. It can add nothing: a run can fall between two
+/// frames, where it meets no burst.
+fn display_in(cycles: i64, pixel_hz: i64) -> i64 {
+    const PAIR: i64 = 2 * (272 + 16) + 16;
+    // the core's cycles while 64 pixels are shown, the part of one rounded up
+    let every = (64 * CORE_HZ as i64 + pixel_hz - 1) / pixel_hz;
+    cycles * PAIR / (every - PAIR) + 2 * PAIR
+}
+
+#[test]
+fn the_whole_pages_are_held_to_the_board_where_it_was_measured() {
+    // the microseconds in MODE 1,8 and in MODE 8,12 of the set, the copy and the page copy
+    let wrong = |version, pages: [[u64; 2]; 3]| {
+        let tests = ["memory_set", "memory_copy", "page_copy"];
+        let figures: Vec<Figure> = tests
+            .iter()
+            .zip(pages)
+            .flat_map(|(test, [alone, shown])| {
+                [("1.8", 480_000, alone), ("8.12", 614_400, shown)].map(|(mode, size, took)| {
+                    Figure {
+                        row: format!("{mode} {test},-,{size},0,1"),
+                        kernel: String::new(),
+                        stride: 0,
+                        ops: 1,
+                        once: [0; 3],
+                        twice: [took; 3],
+                    }
+                })
+            })
+            .collect();
+        let wrong = whole_pages(version, &figures);
+        wrong
+            .iter()
+            .map(|line| line.split(' ').next().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let (rc6, b5) = ("7.000056", "7.000005");
+    let none: [&str; 0] = [];
+    let copies = ["memory_copy", "page_copy"];
+    // what the model takes on each: b5's pixel clock is faster, so the display takes more of it
+    let of_rc6 = [[2049, 3850], [7091, 13_814], [7083, 13_805]];
+    let of_b5 = [[2051, 4583], [7087, 16_059], [7084, 16_023]];
+    assert_eq!(wrong(rc6, of_rc6), none);
+    assert_eq!(wrong(b5, of_b5), none);
+    assert_eq!(wrong(rc6, of_b5), copies);
+    // the board's limits by the byte: 12,163 us over 5,570, and 12,136 over 5,542
+    let at = |more: u64| [of_rc6[0], [5570, 12_163 + more], [5542, 12_136 + more]];
+    assert_eq!(wrong(rc6, at(0)), none);
+    assert_eq!(wrong(rc6, at(1)), copies);
+    // the set has the board's longest run for its limit, which again is RC6's alone
+    let slow_set = [[2049, 4609], of_rc6[1], of_rc6[2]];
+    assert_eq!(wrong(rc6, slow_set), ["memory_set"]);
+    assert_eq!(wrong(b5, slow_set), none);
+    // with no display a byte takes no longer in MODE 8,12, and nothing is quicker than the bus
+    let alone = [[2049, 2620], [7089, 9068], [7083, 9062]];
+    let quick = [[1000, 2578], of_rc6[1], of_rc6[2]];
+    for version in [rc6, b5] {
+        assert_eq!(
+            wrong(version, alone),
+            ["memory_set", "memory_copy", "page_copy"]
+        );
+        assert_eq!(wrong(version, quick), ["memory_set"]);
+    }
+}
+
+#[test]
+fn the_display_can_add_the_bursts_that_fit_in_a_figures_time() {
+    // 16 stores to a row of 4 KB of the array wait at most 33 each, and the run of N turns is
+    // 2,304 cycles without them, so with them the figure is at most 2,832: twice that, 592 of
+    // every 627 more, and two pairs
+    let mut row = Row {
+        mode: "8.12",
+        kernel: "str",
+        memory: "array",
+        size: 4096,
+        stride: 0,
+        passes: 4,
+        before: 2,
+    };
+    let (least, most) = waits(&row, 16, RC6_PIXEL_HZ);
+    row.mode = "1.8";
+    let (least_alone, alone) = waits(&row, 16, RC6_PIXEL_HZ);
+    let time = cycles("str", 0, 16) as i64 + alone;
+    assert_eq!(alone, 528);
+    assert_eq!(most - alone, 2 * time * 592 / 627 + 2 * 592);
+    // and the run of N turns can have met them where the run of 2N met none
+    assert_eq!(least_alone - least, time * 592 / 627 + 2 * 592);
+    // b5's pixel clock is faster: 64 pixels are 979 cycles, so 592 of every 387 more
+    row.mode = "8.12";
+    let (least, most) = waits(&row, 16, B5_PIXEL_HZ);
+    assert_eq!(most - alone, 2 * time * 592 / 387 + 2 * 592);
+    assert_eq!(least_alone - least, time * 592 / 387 + 2 * 592);
+    // nothing where nothing goes to the SDRAM
+    row.mode = "8.12";
+    row.memory = "flash";
+    row.kernel = "ldr";
+    assert_eq!(waits(&row, 16, RC6_PIXEL_HZ).1, 0);
+}
+
 /// Whether a figure is what the runs, its rule and the memory's waits give. Its six numbers have
 /// to be the lowest, the middle and the highest of the runs of N turns, and then of 2N. The lowest
 /// of 2N less the lowest of N has to be the rule and the waits: where there is nothing to wait
@@ -559,13 +675,13 @@ fn a_block_that_the_cache_may_or_may_not_hold_can_cost_either_run_more() {
     // 1,024 lines a run of N turns, 20 cycles the most for each: 20,480. The run of N turns may
     // have missed every line and the run of 2N none, or the run of 2N, twice as long, every line
     // and the run of N none
-    let (least, most) = waits(&row(16_384), 1024);
+    let (least, most) = waits(&row(16_384), 1024, RC6_PIXEL_HZ);
     assert!((least..=most).contains(&30_000), "{least}..={most}");
     assert!(!(least..=most).contains(&40_961), "{least}..={most}");
     assert_eq!((least, most), (-20_480, 40_960));
     // a small block is in the cache for both, and one far too large for both is not
-    assert_eq!(waits(&row(1024), 1024), (0, 0));
-    assert!(waits(&row(65_536), 1024).0 > 0);
+    assert_eq!(waits(&row(1024), 1024, RC6_PIXEL_HZ), (0, 0));
+    assert!(waits(&row(65_536), 1024, RC6_PIXEL_HZ).0 > 0);
 }
 
 #[test]
@@ -581,9 +697,11 @@ fn a_block_of_memory_that_is_not_cached_is_held_the_same_at_every_size() {
     };
     for size in [4096, 8192, 16_384, 32_768, 65_536] {
         // the AXI RAM's 5 cycles a load, and for the shown SDRAM from a beat to a row and a word
-        let held = |mode, memory| waits(&row(mode, memory, size), 1024);
+        let held = |mode, memory| waits(&row(mode, memory, size), 1024, RC6_PIXEL_HZ);
         assert_eq!(held("1.8", "axi"), (5_120, 5_120), "{size}");
-        assert_eq!(held("8.12", "shown"), (4_096, 39_936), "{size}");
+        // and the display's bursts, for a time of 6,912 cycles by the rule and those 39,936: the
+        // run of N turns may have met all that fit in it, the run of 2N all that fit in twice it
+        assert_eq!(held("8.12", "shown"), (-41_320, 129_585), "{size}");
     }
 }
 
@@ -601,7 +719,7 @@ fn a_long_load_stream_may_find_more_in_the_cache_for_one_run_than_for_the_other(
     // 2,048 lines a pass, 13 cycles the least and 20 the most for each: what two runs on a board
     // of this emulator's waited, the run of 2N less the run of N
     for (kernel, ops, waited) in [("ldrb", 65_536, 19_886), ("ldm8", 2048, 19_645)] {
-        let (least, most) = waits(&row(kernel), ops);
+        let (least, most) = waits(&row(kernel), ops, RC6_PIXEL_HZ);
         assert!(
             (least..=most).contains(&waited),
             "{kernel} {least}..={most}"
@@ -626,18 +744,24 @@ fn a_store_on_a_block_that_does_not_fit_cannot_come_free() {
     for memory in ["array", "page"] {
         // half of 32 bytes at 2 cycles a byte, 1,024 times, less 256 for the buffer and the
         // 14,848 of the rule
-        assert_eq!(waits(&row("stm8", memory, 65_536), 1024).0, 17_664);
-        assert_eq!(waits(&row("stm8", memory, 4096), 1024).0, 0);
+        assert_eq!(
+            waits(&row("stm8", memory, 65_536), 1024, RC6_PIXEL_HZ).0,
+            17_664
+        );
+        assert_eq!(waits(&row("stm8", memory, 4096), 1024, RC6_PIXEL_HZ).0, 0);
     }
     // a byte at a time is slower in the core than on the bus: nothing need be waited
-    assert_eq!(waits(&row("strb", "array", 65_536), 16_384).0, 0);
-    assert_eq!(waits(&row("stm8", "dtcm", 65_536), 1024).0, 0);
+    assert_eq!(
+        waits(&row("strb", "array", 65_536), 16_384, RC6_PIXEL_HZ).0,
+        0
+    );
+    assert_eq!(waits(&row("stm8", "dtcm", 65_536), 1024, RC6_PIXEL_HZ).0, 0);
 }
 
 /// What the memory can make the operations of a figure wait, the least and the most, in all. The
 /// cycles are what the emulator charges beyond its flat cost of each instruction; the flat cost
 /// is the rule's.
-fn waits(row: &Row, ops: u64) -> (i64, i64) {
+fn waits(row: &Row, ops: u64, pixel_hz: i64) -> (i64, i64) {
     let (source, destination) = row
         .memory
         .split_once('>')
@@ -720,8 +844,20 @@ fn waits(row: &Row, ops: u64) -> (i64, i64) {
             floor = on_the_bus.saturating_sub(4 * 32 * 2 + cycles(row.kernel, row.stride, ops));
         }
     }
-    let most = (most * ops as f64).ceil() as i64;
-    let least = ((least * ops as f64) as i64).max(floor as i64);
+    let mut most = (most * ops as f64).ceil() as i64;
+    let mut least = ((least * ops as f64) as i64).max(floor as i64);
+    let sdram = |memory: &str| matches!(memory, "array" | "page" | "shown");
+    if row.mode == "8.12" && most > 0 && (sdram(source) || sdram(destination)) {
+        // A figure is a run of 2N turns less a run of N, each with anything from none of the
+        // display's share to all that fits in its time. What the least gives up by that: a run of
+        // N can have met nearly as many cycles of the display's as it took without it, so the
+        // least holds these figures to little, and for some, like the uncached chase of the shown
+        // page, to nothing at all. A model that charged them too little would pass here. The
+        // board's figures in the core's own tests are what hold that.
+        let run = cycles(row.kernel, row.stride, ops) as i64 + most;
+        least -= display_in(run, pixel_hz);
+        most += display_in(2 * run, pixel_hz);
+    }
     // a block that the cache may or may not hold: none of it where it caches neither memory
     let cached = !(uncached(source) && uncached(destination));
     if cached && (4097..65_536).contains(&row.size) {
@@ -1260,6 +1396,54 @@ fn firmware_flash(cpu: &mut Cpu) -> Vec<u32> {
     flash
 }
 
+/// What is wrong with the whole pages of MODE 8,12 in tm_basic's figures, from firmware
+/// `version`: a page of 640 by 480 of 16 bits, 614,400 bytes, against MODE 1,8's of 480,000.
+///
+/// Every firmware: the bus to the SDRAM takes 2 cycles a byte and the refresh its share, 2,579 us
+/// for the page's writes, and nothing can be quicker than that. And the display is in the SDRAM
+/// in MODE 8,12 and not in MODE 1,8, so a byte takes longer there.
+///
+/// RC6 too: no more than the board, which ran it on 22 December 2026, twice. Another firmware is
+/// not held to that: b5's pixel clock in MODE 8,12 is 31.38 MHz to RC6's 25.21, so its display
+/// takes more of the SDRAM than the one measured.
+///
+/// - The set: the board's longest run of one pass, in microseconds.
+/// - The copies are slow here in both modes, so the board's microseconds are no limit for them:
+///   the model takes 7,091 us for the copy in MODE 1,8, where the board takes 5,518, 28% more,
+///   and 13,814 in MODE 8,12 against 11,941, 16% more. The firmware's copy stores words out of
+///   the order of their addresses, and each such store is charged as a write of its own. What can
+///   be held is what the display adds: the time by the byte in MODE 8,12 over that in MODE 1,8 is
+///   no more than the board's, its longest run of one pass in MODE 8,12 over the middle one of
+///   the same run of the program in MODE 1,8. The bytes of the two pages cancel out of that.
+fn whole_pages(version: &str, figures: &[Figure]) -> Vec<String> {
+    let measured = version == "7.000056";
+    let mut wrong = Vec::new();
+    // the board's run of one pass: the longest in MODE 8,12 and, of the copies, the one in 1,8
+    for (test, longest, alone) in [
+        ("memory_set", 4608, None),
+        ("memory_copy", 12_163, Some(5570)),
+        ("page_copy", 12_136, Some(5542)),
+    ] {
+        let took = |mode, size| {
+            let row = format!("{mode} {test},-,{size},0,1");
+            let figure = figures.iter().find(|f| f.row == row).unwrap();
+            figure.of_the_operations(1) as u64
+        };
+        let (narrow, wide) = (took("1.8", 480_000), took("8.12", 614_400));
+        let too_long = measured
+            && match alone {
+                None => wide > longest,
+                // wide / 614,400 over narrow / 480,000 against longest / 614,400 over alone /
+                // 480,000
+                Some(alone) => wide * alone > longest * narrow,
+            };
+        if wide < 2579 || wide * 480_000 <= narrow * 614_400 || too_long {
+            wrong.push(format!("{test} takes {wide} us, and {narrow} in MODE 1,8"));
+        }
+    }
+    wrong
+}
+
 fn runs_the_timing_programs(firmware: &Firmware, version: &str, name: &str) {
     let mut machine = board(firmware, name);
     let flash = firmware_flash(&mut machine.cpu);
@@ -1318,7 +1502,7 @@ fn runs_the_timing_programs(firmware: &Firmware, version: &str, name: &str) {
             .zip(&calls)
             .zip(&rows)
             .filter(|((figure, call), row)| {
-                let (least, most) = waits(row, figure.ops);
+                let (least, most) = waits(row, figure.ops, pixel_hz(version));
                 // the fraction of a cycle carried over is a cycle either way
                 let fraction = i64::from(most > 0);
                 !as_the_rule(figure, &call.runs, (least - fraction, most + fraction))
@@ -1369,21 +1553,8 @@ fn runs_the_timing_programs(firmware: &Firmware, version: &str, name: &str) {
             "{figure:?}"
         );
     }
-    // A 640 by 480 page of 16 bits, 614,400 bytes. The bus to the SDRAM takes 2 cycles a byte and
-    // the refresh its share, 2,579 us for the page's writes, and nothing can be quicker than that.
-    // The board took the longer time of each, on 22 December 2026, sharing its SDRAM with the
-    // display, which is not modelled. (docs/speed.md's 589 us and 2,400 us are what the emulator
-    // took with no memory to wait for.)
-    for (test, board) in [
-        ("memory_set", 3542),
-        ("memory_copy", 11_941),
-        ("page_copy", 11_792),
-    ] {
-        let row = format!("8.12 {test},-,614400,0,1");
-        let figure = figures.iter().find(|f| f.row == row).unwrap();
-        let took = figure.of_the_operations(1) as u64;
-        assert!((2579..=board).contains(&took), "{test} takes {took} us");
-    }
+    let wrong = whole_pages(version, &figures);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

@@ -10,9 +10,22 @@
 //! The figures that data side constants come from, where they are among the rows, are in
 //! `SOURCES`.
 //!
-//! The rows here are MODE 1.8's for the SDRAM (an array and a page), the AXI RAM and the flash,
+//! `BOARD` has MODE 1.8's rows for the SDRAM (an array and a page), the AXI RAM and the flash,
 //! and MODE 8,12's for the SRAM: of a block over 4 KB, a chase, and streams of loads and of
-//! stores, the AXI RAM's loads and the flash's stores apart. The rest of tm_mem is not here:
+//! stores, the AXI RAM's loads and the flash's stores apart.
+//!
+//! `BOARD_8_12` has MODE 8,12's rows for the SDRAM, where the display has its share: an array, a
+//! page and the page on show, of 64 KB and more, fed from several places in the visible lines.
+//! All are checks, none a source. The page on show is not cached: its stores and its `ldr` are
+//! here, but its loads by their size and its chase are not, as a load that is not cached costs
+//! what the emulator cannot say yet (it does not follow what needs a load's result).
+//!
+//! The whole pages of 614,400 bytes are left out too. A run of the board's takes a quarter of a
+//! frame or more, a run of twice the turns half or more, so the longer one meets the blank more
+//! often, and how often is not in the figures: the board's stores of a whole page are about a
+//! seventh quicker than its stores of 64 KB, where the display is at work all through.
+//!
+//! The rest of tm_mem is not here:
 //!
 //! - the two loops, which time no memory;
 //! - the DTCM, which gives the pace;
@@ -21,8 +34,6 @@
 //!   the two tests below hold what a cached one costs, and the AXI RAM is not cached;
 //! - the loads of AXI RAM, chases and streams: its figures for loads come from them, those in a
 //!   stream, and a load on its own costs more, which is not modelled;
-//! - the shown page, and the SDRAM in MODE 8,12: the display's share of the memory is not
-//!   modelled;
 //! - MODE 8,12's second measure of the flash.
 //!
 //! So the figures for loads of AXI RAM have no row here.
@@ -31,8 +42,11 @@
 //! word of this one, so up to 3 cycles of what a miss waits are taken off the DTCM's pace, which
 //! already holds the time from a load to the use of its word.
 
+use super::attributes::{MPU_RASR, MPU_RBAR, MPU_RNR};
 use super::tests::rc6;
 use super::*;
+use crate::clock::CORE_HZ;
+use crate::ltdc::{LayerReads, Reads, Running};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -41,9 +55,10 @@ enum Place {
     Axi,
     Flash,
     Sram,
+    Shown,
 }
 
-use Place::{Array, Axi, Flash, Page, Sram};
+use Place::{Array, Axi, Flash, Page, Shown, Sram};
 
 impl Place {
     fn base(self) -> u32 {
@@ -53,6 +68,7 @@ impl Place {
             Axi => 0x2400_0000,
             Flash => 0x0800_0000,
             Sram => 0x3000_0000,
+            Shown => 0xD000_0000,
         }
     }
 }
@@ -243,6 +259,63 @@ const BOARD: &[(Place, &str, u32, u32, [f64; 2])] = &[
     (Sram, "ldm8", 65_536, 0, [24.65, 24.14]),
     (Sram, "vldr64", 65_536, 0, [5.70, 6.04]),
 ];
+/// MODE 8,12's rows.
+const BOARD_8_12: &[(Place, &str, u32, u32, [f64; 2])] = &[
+    (Array, "chase", 65_536, 4, [18.88, 18.18]),
+    (Array, "chase", 65_536, 32, [124.33, 122.90]),
+    (Array, "chase", 65_536, 64, [120.97, 121.55]),
+    (Array, "chase", 65_536, 1024, [135.24, 135.39]),
+    (Array, "chase", 65_536, 4096, [166.39, 165.93]),
+    (Array, "chase", 262_144, 4, [16.58, 15.53]),
+    (Array, "chase", 262_144, 32, [137.77, 137.02]),
+    (Array, "chase", 262_144, 64, [138.49, 135.47]),
+    (Array, "chase", 262_144, 1024, [156.67, 156.98]),
+    (Array, "chase", 262_144, 4096, [166.03, 167.28]),
+    (Array, "ldrb", 65_536, 0, [5.19, 4.41]),
+    (Array, "ldrh", 65_536, 0, [9.10, 9.45]),
+    (Array, "ldr", 65_536, 0, [17.76, 16.71]),
+    (Array, "ldrd", 65_536, 0, [33.78, 34.05]),
+    (Array, "ldm8", 65_536, 0, [133.41, 142.69]),
+    (Array, "vldr64", 65_536, 0, [33.75, 33.54]),
+    (Array, "strb", 65_536, 0, [3.53, 3.54]),
+    (Array, "strh", 65_536, 0, [7.07, 7.03]),
+    (Array, "str", 65_536, 0, [14.11, 14.16]),
+    (Array, "strd", 65_536, 0, [28.31, 28.32]),
+    (Array, "stm8", 65_536, 0, [113.20, 113.29]),
+    (Array, "vstr64", 65_536, 0, [28.24, 28.11]),
+    (Array, "str_line", 65_536, 0, [29.40, 30.30]),
+    (Page, "chase", 65_536, 4, [18.92, 19.35]),
+    (Page, "chase", 65_536, 32, [121.19, 123.40]),
+    (Page, "chase", 65_536, 64, [117.78, 128.35]),
+    (Page, "chase", 65_536, 1024, [135.72, 134.91]),
+    (Page, "chase", 65_536, 4096, [166.97, 165.97]),
+    (Page, "chase", 262_144, 4, [15.07, 18.52]),
+    (Page, "chase", 262_144, 32, [138.72, 140.61]),
+    (Page, "chase", 262_144, 64, [141.70, 140.77]),
+    (Page, "chase", 262_144, 1024, [159.77, 159.29]),
+    (Page, "chase", 262_144, 4096, [166.49, 166.39]),
+    (Page, "ldrb", 65_536, 0, [5.05, 4.99]),
+    (Page, "ldrh", 65_536, 0, [9.75, 9.86]),
+    (Page, "ldr", 65_536, 0, [17.24, 17.14]),
+    (Page, "ldrd", 65_536, 0, [33.39, 34.98]),
+    (Page, "ldm8", 65_536, 0, [147.66, 136.95]),
+    (Page, "vldr64", 65_536, 0, [36.21, 34.66]),
+    (Page, "strb", 65_536, 0, [3.57, 3.56]),
+    (Page, "strh", 65_536, 0, [7.13, 7.13]),
+    (Page, "str", 65_536, 0, [14.39, 14.16]),
+    (Page, "strd", 65_536, 0, [28.49, 28.63]),
+    (Page, "stm8", 65_536, 0, [113.19, 114.03]),
+    (Page, "vstr64", 65_536, 0, [28.46, 28.34]),
+    (Page, "str_line", 65_536, 0, [30.78, 30.53]),
+    (Shown, "ldr", 65_536, 0, [42.03, 42.05]),
+    (Shown, "strb", 65_536, 0, [3.61, 3.57]),
+    (Shown, "strh", 65_536, 0, [7.21, 7.12]),
+    (Shown, "str", 65_536, 0, [14.18, 14.21]),
+    (Shown, "strd", 65_536, 0, [28.54, 28.32]),
+    (Shown, "stm8", 65_536, 0, [115.33, 114.00]),
+    (Shown, "vstr64", 65_536, 0, [28.84, 28.40]),
+    (Shown, "str_line", 65_536, 0, [29.15, 29.20]),
+];
 /// The same kernels on the DTCM, which both modes give the same: what an operation costs with
 /// nothing to wait for.
 const DTCM: &[(&str, [f64; 2])] = &[
@@ -294,6 +367,59 @@ const OUT: &[(Place, &str, u32, u32)] = &[
     (Sram, "chase", 32_768, 32),
     (Sram, "chase", 32_768, 64),
 ];
+
+/// The rows of `BOARD_8_12` that stay out of 10% of the board.
+const OUT_8_12: &[(Place, &str, u32, u32)] = &[
+    // A chase that misses, its lines in order or nearly, is 11 to 14% under the board. The model
+    // is 4 to 10% under it on the same chases in MODE 1,8, and the display adds less here than on
+    // the board (1.54 to 1.57 times MODE 1,8's time against 1.62 to 1.71): why is not known.
+    (Array, "chase", 65_536, 32),
+    (Array, "chase", 65_536, 64),
+    // The other way: the board's middle runs are quicker than the model, 16.58 and 15.53 in the
+    // array. The same row of the page gives 15.07 and 18.52, which the model's 19.24 is within
+    // 10% of. Why the runs differ by that much is not known.
+    (Array, "chase", 262_144, 4),
+    // As the first two.
+    (Array, "chase", 262_144, 32),
+    (Array, "chase", 262_144, 64),
+    (Page, "chase", 65_536, 32),
+    (Page, "chase", 262_144, 32),
+    (Page, "chase", 262_144, 64),
+    // A word stored to each line, 11% under. Not known.
+    (Page, "str_line", 65_536, 0),
+];
+
+/// The lines of the frame that each row is fed from.
+const PLACES: [u64; 5] = [40, 130, 220, 310, 400];
+
+/// MODE 8,12 as 7.00.00RC6 sets it: 800 by 525 pixels at 25.2 MHz, a window of 640 by 480 from
+/// pixel 144 of line 35, and the two layers' pages of 16 bits one after the other.
+fn mode_8_12() -> Reads {
+    let layer = |base| {
+        Some(LayerReads {
+            top: 35,
+            bottom: 515,
+            left: 144,
+            bytes_per_pixel: 2,
+            base,
+            pitch: 1280,
+            line_bytes: 1280,
+        })
+    };
+    Reads {
+        running: Some(Running {
+            cycle: 0,
+            pixel: 0,
+            hz: PIXEL_HZ,
+        }),
+        width: 800,
+        height: 525,
+        layers: [layer(Shown.base()), layer(Shown.base() + 614_400)],
+    }
+}
+
+/// 8 MHz by 104 / 33.
+const PIXEL_HZ: u64 = 25_212_121;
 
 /// The cycles from a load to the use of what it loaded, when it hits: 3.75 an operation of the
 /// DTCM's chase, of which the load itself is under one.
@@ -358,6 +484,21 @@ impl Run {
         }
     }
 
+    /// The same in MODE 8,12, where the first 1.5 MB of the SDRAM is shared, and so not
+    /// cached, and the display runs: from the start of `line` of a frame.
+    fn shown(memory: Place, size: u32, line: u64) -> Run {
+        let mut run = Run::new(memory, size);
+        for (number, base) in [(2, 0xD000_0000), (3, 0xD008_0000), (4, 0xD010_0000)] {
+            run.data.system_write(MPU_RNR, number);
+            run.data.system_write(MPU_RBAR, base);
+            run.data.system_write(MPU_RASR, 0x1307_0025);
+        }
+        run.data.display_reads().tell(mode_8_12());
+        let line_pixels = 800 * line;
+        run.time = line_pixels * CORE_HZ / PIXEL_HZ * 1000;
+        run
+    }
+
     /// An access made `after` thousandths into the operation, `nth` of its instruction. Gives
     /// what it waited, in thousandths. The data side is told the whole cycles as the time and the
     /// rest as what the core is past them.
@@ -416,13 +557,12 @@ fn pace(name: &str) -> f64 {
     (row.1[0] + row.1[1]) / 2.0
 }
 
-/// The cycles an operation that the model gives: a walk of the block to settle, and then some
-/// more that are counted.
-fn modelled(memory: Place, name: &str, size: u32, stride: u32) -> f64 {
+/// The cycles an operation that the model gives in `run`: a walk of the block to settle, and then
+/// some more that are counted.
+fn modelled(mut run: Run, name: &str, size: u32, stride: u32) -> f64 {
     let kernel = kernel(name, stride);
     let walk = (size / kernel.advance).max(1);
     let pace = (pace(name) * 1000.0).round() as u64;
-    let mut run = Run::new(memory, size);
     // the chase's state changes slowly, so it is counted over as long as the program runs it
     let (settle, count) = if name == "chase" {
         (16 * walk, 16 * walk)
@@ -435,29 +575,48 @@ fn modelled(memory: Place, name: &str, size: u32, stride: u32) -> f64 {
     (run.time - start) as f64 / 1000.0 / f64::from(count * kernel.ops)
 }
 
+/// Whether `model` is within 10% of the board's two runs, after printing the row.
+fn within(row: &(Place, &str, u32, u32, [f64; 2]), model: f64, source: bool) -> bool {
+    let &(memory, name, size, stride, board) = row;
+    let (low, high) = (board[0].min(board[1]), board[0].max(board[1]));
+    let within = model >= low * 0.9 && model <= high * 1.1;
+    println!(
+        "{memory:?},{name},{size},{stride}: board {:.2} {:.2} model {model:.2} {} {}",
+        board[0],
+        board[1],
+        if source { "source" } else { "check" },
+        if within { "ok" } else { "OUT" }
+    );
+    within
+}
+
 #[test]
 fn fed_at_the_boards_pace_the_model_takes_what_the_board_took() {
     let mut out = Vec::new();
-    for &(memory, name, size, stride, board) in BOARD {
-        let model = modelled(memory, name, size, stride);
-        let (low, high) = (board[0].min(board[1]), board[0].max(board[1]));
-        let within = model >= low * 0.9 && model <= high * 1.1;
-        println!(
-            "{memory:?},{name},{size},{stride}: board {:.2} {:.2} model {model:.2} {} {}",
-            board[0],
-            board[1],
-            if SOURCES.contains(&(memory, name, size, stride)) {
-                "source"
-            } else {
-                "check"
-            },
-            if within { "ok" } else { "OUT" }
-        );
-        if !within {
+    for row in BOARD {
+        let &(memory, name, size, stride, _) = row;
+        let model = modelled(Run::new(memory, size), name, size, stride);
+        if !within(row, model, SOURCES.contains(&(memory, name, size, stride))) {
             out.push((memory, name, size, stride));
         }
     }
     assert_eq!(out, OUT);
+}
+
+#[test]
+fn beside_the_display_the_model_takes_what_the_board_took() {
+    let mut out = Vec::new();
+    for row in BOARD_8_12 {
+        let &(memory, name, size, stride, _) = row;
+        let sum: f64 = PLACES
+            .iter()
+            .map(|&line| modelled(Run::shown(memory, size, line), name, size, stride))
+            .sum();
+        if !within(row, sum / PLACES.len() as f64, false) {
+            out.push((memory, name, size, stride));
+        }
+    }
+    assert_eq!(out, OUT_8_12);
 }
 
 /// A block of up to 4 KB of cached memory is all in the cache once it has been read.

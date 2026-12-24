@@ -216,6 +216,21 @@ impl Bus {
         self.carry = carry;
     }
 
+    /// When work given to the bus at cycle `now` would start on it.
+    pub(super) fn ready(&self, now: u64) -> u64 {
+        self.free.max(self.core_time(now))
+    }
+
+    /// Keeps the bus until time `start`, for work that cannot start before.
+    pub(super) fn hold(&mut self, start: u64) {
+        self.free = self.free.max(start);
+    }
+
+    /// When the bus has done all it was given.
+    pub(super) fn free(&self) -> u64 {
+        self.free
+    }
+
     /// The core's time when it has counted `now` cycles.
     fn core_time(&self, now: u64) -> u64 {
         now * MILLI + self.carry
@@ -297,7 +312,7 @@ impl Bus {
 
     /// Waits until the store buffer can take the entry of `address`: there is no wait if it
     /// merges with the last one, or else fewer than [`STORE_ENTRIES`] are left.
-    fn make_room(&mut self, now: u64, address: u32) -> u32 {
+    pub(super) fn make_room(&mut self, now: u64, address: u32) -> u32 {
         self.retire(now);
         let held = self.stores.len();
         if self.merges(address) || held < STORE_ENTRIES {

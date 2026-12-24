@@ -1,4 +1,5 @@
 use super::*;
+use crate::clock::CORE_HZ;
 use crate::rcc::{RCC_BASE, RCC_SIZE, Rcc};
 use crate::{FrameError, MemoryMap, ResetCause};
 
@@ -34,6 +35,7 @@ struct Machine {
     clock: Clock,
     irqs: Irqs,
     pixel_clock: PixelClock,
+    reads: DisplayReads,
 }
 
 impl Machine {
@@ -62,23 +64,23 @@ impl Machine {
         let clock = memory.clock();
         let irqs = Irqs::new();
         let pixel_clock = pixel_clock(&mut memory, &clock);
+        let reads = DisplayReads::default();
+        let ltdc = Ltdc::new(
+            clock.clone(),
+            memory.display(),
+            irqs.clone(),
+            pixel_clock.clone(),
+            reads.clone(),
+        );
         memory
-            .map_peripheral(
-                LTDC_BASE,
-                LTDC_SIZE,
-                Box::new(Ltdc::new(
-                    clock.clone(),
-                    memory.display(),
-                    irqs.clone(),
-                    pixel_clock.clone(),
-                )),
-            )
+            .map_peripheral(LTDC_BASE, LTDC_SIZE, Box::new(ltdc))
             .unwrap();
         Machine {
             memory,
             clock,
             irqs,
             pixel_clock,
+            reads,
         }
     }
 
@@ -1037,4 +1039,180 @@ fn layer_2_and_its_colour_table_come_from_its_own_registers() {
     // Layer 2's table has green at 1 and layer 1's blue, so layer 2 shows over layer 1
     // where its pixel is not transparent: all of it.
     assert_eq!(frame.pixel(0, 0), [0, 0xFF, 0]);
+}
+
+/// The registers of MODE 8,12 as the firmware writes them: the timing, a layer of ARGB4444 of
+/// 640 by 480 and the reload.
+fn mode_8_12(m: &mut Machine) {
+    for (offset, value) in [
+        (BPCR, 0x008F_0022),
+        (AWCR, 0x030F_0202),
+        (TWCR, 0x031F_020C),
+        (0x88, 0x030F_0090), // L1WHPCR
+        (0x8C, 0x0202_0023), // L1WVPCR
+        (0x94, 4),           // L1PFCR: ARGB4444
+        (0xAC, 0xD000_0000), // L1CFBAR
+        (0xB0, 0x0500_0507), // L1CFBLR
+        (0xB4, 480),         // L1CFBLNR
+        (0x84, 1),           // L1CR: LEN
+        (SRCR, IMR),
+    ] {
+        m.memory.write32(LTDC_BASE + offset, value);
+    }
+}
+
+const MODE_8_12_LAYER: LayerReads = LayerReads {
+    top: 35,
+    bottom: 515,
+    left: 144,
+    bytes_per_pixel: 2,
+    base: 0xD000_0000,
+    pitch: 1280,
+    line_bytes: 1280,
+};
+
+#[test]
+fn the_data_side_is_told_what_is_read_and_when() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    // not enabled: nothing runs
+    assert_eq!(m.reads.last().running, None);
+    m.at(100);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    let running = Running {
+        cycle: 100,
+        pixel: 0,
+        hz: PIXEL_HZ,
+    };
+    let reads = m.reads.last();
+    assert_eq!(reads.running, Some(running));
+    assert_eq!((reads.width, reads.height), (800, 525));
+    assert_eq!(reads.layers, [Some(MODE_8_12_LAYER), None]);
+    // Nothing changes while the frame only goes on, or with a write that is not yet in use.
+    m.at(5_000_000);
+    m.isr();
+    m.memory.write32(LTDC_BASE + 0xAC, 0xD009_6000);
+    assert_eq!(m.reads.last(), reads);
+    m.memory.write32(SRCR_ADDR, IMR);
+    let mut flipped = MODE_8_12_LAYER;
+    flipped.base = 0xD009_6000;
+    assert_eq!(m.reads.last().layers, [Some(flipped), None]);
+    // a reset leaves nothing
+    m.memory.reset_peripherals(ResetCause::Software);
+    assert_eq!(m.reads.last().running, None);
+    assert_eq!(m.reads.last().layers, [None; 2]);
+}
+
+#[test]
+fn a_reload_held_to_the_blank_is_told_when_it_is_done() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    m.memory.write32(LTDC_BASE + 0xAC, 0xD009_6000);
+    m.memory.write32(SRCR_ADDR, VBR);
+    assert_eq!(m.reads.last().layers[0], Some(MODE_8_12_LAYER));
+    m.at(FRAME);
+    m.tick_if_due();
+    assert_eq!(m.reads.last().layers[0].unwrap().base, 0xD009_6000);
+}
+
+#[test]
+fn a_new_pixel_clock_is_told_with_where_the_frame_is() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    m.at(1_000_000);
+    m.pixel_clock.set(PIXEL_HZ_640);
+    m.tick_if_due();
+    // 1,000,000 cycles at 49.5 MHz are 103,125 pixels
+    let running = Running {
+        cycle: 1_000_000,
+        pixel: 103_125,
+        hz: PIXEL_HZ_640,
+    };
+    assert_eq!(m.reads.last().running, Some(running));
+}
+
+#[test]
+fn a_layer_reads_the_lines_it_fetches_of_those_in_the_active_area() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    // 100 lines only, and L8 through the colour table
+    m.memory.write32(LTDC_BASE + 0xB4, 100);
+    m.memory.write32(LTDC_BASE + 0x94, 5);
+    m.memory.write32(LTDC_BASE + 0xB0, 0x0280_0287);
+    m.memory.write32(LTDC_BASE + 0x84, 0x11);
+    m.memory.write32(SRCR_ADDR, IMR);
+    let layer = m.reads.last().layers[0].unwrap();
+    assert_eq!((layer.top, layer.bottom), (35, 135));
+    assert_eq!(
+        (layer.bytes_per_pixel, layer.pitch, layer.line_bytes),
+        (1, 640, 640)
+    );
+    // off, the colour table left on
+    m.memory.write32(LTDC_BASE + 0x84, 0x10);
+    m.memory.write32(SRCR_ADDR, IMR);
+    assert_eq!(m.reads.last().layers, [None; 2]);
+}
+
+#[test]
+fn a_layer_in_a_format_that_is_not_drawn_reads_nothing() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    // AL44, and L8 with no colour table
+    for format in [6, 5] {
+        m.memory.write32(LTDC_BASE + 0x94, format);
+        m.memory.write32(SRCR_ADDR, IMR);
+        assert_eq!(m.reads.last().layers, [None; 2], "{format}");
+    }
+}
+
+#[test]
+fn a_layer_with_nothing_to_show_reads_nothing() {
+    for (what, offset, value) in [
+        // from pixel 784 on, past the active area's last
+        ("no column", 0x88, 0x031F_0310),
+        // no line fetched (CFBLNR)
+        ("no line", 0xB4, 0),
+        // a line length of 7 is no byte (CFBLR)
+        ("no byte", 0xB0, 0x0500_0007),
+    ] {
+        let mut m = Machine::new();
+        mode_8_12(&mut m);
+        m.memory.write32(GCR_ADDR, LTDCEN);
+        m.memory.write32(LTDC_BASE + offset, value);
+        m.memory.write32(SRCR_ADDR, IMR);
+        assert_eq!(m.reads.last().layers, [None; 2], "{what}");
+    }
+}
+
+#[test]
+fn a_new_size_or_porch_is_told_at_once() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    m.memory.write32(TWCR_ADDR, BOARD_TWCR);
+    assert_eq!(m.reads.last().width, 1056);
+    // the porch a line shorter: the window starts a line later in the active area
+    m.memory.write32(LTDC_BASE + BPCR, 0x008F_0021);
+    assert_eq!(m.reads.last().layers[0].unwrap().bottom, 515);
+    m.memory.write32(LTDC_BASE + AWCR, 0x030F_0102);
+    assert_eq!(m.reads.last().layers[0].unwrap().bottom, 259);
+}
+
+#[test]
+fn a_window_that_starts_before_the_active_area_reads_from_where_it_shows() {
+    let mut m = Machine::new();
+    mode_8_12(&mut m);
+    m.memory.write32(GCR_ADDR, LTDCEN);
+    // 10 pixels and 2 lines before the active area, which starts at pixel 144 of line 35
+    m.memory.write32(LTDC_BASE + 0x88, 0x030F_0086);
+    m.memory.write32(LTDC_BASE + 0x8C, 0x0202_0021);
+    m.memory.write32(SRCR_ADDR, IMR);
+    let layer = m.reads.last().layers[0].unwrap();
+    assert_eq!((layer.top, layer.left), (35, 144));
+    assert_eq!(layer.base, 0xD000_0000 + 2 * 1280 + 20);
+    assert_eq!(layer.line_bytes, 1260);
 }

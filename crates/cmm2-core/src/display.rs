@@ -63,9 +63,12 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
+use crate::ltdc::LayerReads;
+
 mod blend;
 mod format;
 use blend::composite;
+use format::Format;
 
 /// The registers the frame depends on, as the controller holds them. The layer ones are those
 /// of the last reload.
@@ -230,6 +233,80 @@ impl Active {
             bottom: from(layer.wvpcr >> 16, 0x7FF, self.v_porch) + 1,
         }
     }
+
+    fn fetched(&self, layer: &Layer, bytes_per_pixel: usize) -> Fetched {
+        let window = self.window(layer);
+        let (width, height) = (self.width as i64, self.height as i64);
+        let x0 = window.left.clamp(0, width);
+        let x1 = window.right.clamp(x0, width);
+        let y0 = window.top.clamp(0, height);
+        // Only CFBLNR lines of the window are fetched.
+        let lines_end = window
+            .bottom
+            .min(window.top + i64::from(layer.cfblnr & 0x7FF));
+        let y1 = lines_end.clamp(y0, height);
+        Fetched {
+            x0: x0 as usize,
+            x1: x1 as usize,
+            y0: y0 as usize,
+            y1: y1 as usize,
+            skip_bytes: (x0 - window.left).max(0) as usize * bytes_per_pixel,
+            skip_lines: (y0 - window.top).max(0) as u32,
+        }
+    }
+
+    /// What the layer reads of memory in each frame, in the frame's own lines and pixels:
+    /// `None` for one that is off, has nothing to show, or has a format that is not drawn.
+    fn reads(&self, layer: &Layer) -> Option<LayerReads> {
+        if layer.cr & LEN == 0 {
+            return None;
+        }
+        let bytes_per_pixel = Format::of(layer).ok()?.bytes_per_pixel();
+        let f = self.fetched(layer, bytes_per_pixel);
+        let line_bytes = fetched_bytes(layer).saturating_sub(f.skip_bytes);
+        if f.x1 == f.x0 || f.y1 == f.y0 || line_bytes == 0 {
+            return None;
+        }
+        // the active area's first line and pixel are those after the porches
+        let line = |y: usize| y as u64 + u64::from(self.v_porch) + 1;
+        Some(LayerReads {
+            top: line(f.y0),
+            bottom: line(f.y1),
+            left: f.x0 as u64 + u64::from(self.h_porch) + 1,
+            bytes_per_pixel: bytes_per_pixel as u32,
+            base: layer
+                .cfbar
+                .wrapping_add(pitch(layer).wrapping_mul(f.skip_lines))
+                .wrapping_add(f.skip_bytes as u32),
+            pitch: pitch(layer),
+            line_bytes: line_bytes as u32,
+        })
+    }
+}
+
+/// What of a layer's window is fetched and in the active area: the columns and rows of the
+/// picture that it covers, none if the ends meet the starts, and how far into the framebuffer the
+/// first of them is, in bytes of its line and in lines.
+struct Fetched {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    skip_bytes: usize,
+    skip_lines: u32,
+}
+
+/// CFBLL is the number of bytes in a line, plus 7 (RM0433 32.7.23, p. 1229). The F4 and F7 had 3.
+const CFBLL_EXTRA: usize = 7;
+
+/// The bytes a line that the layer fetches.
+fn fetched_bytes(layer: &Layer) -> usize {
+    (layer.cfblr as usize & 0x1FFF).saturating_sub(CFBLL_EXTRA)
+}
+
+/// The step in bytes from a line of the framebuffer to the next.
+fn pitch(layer: &Layer) -> u32 {
+    layer.cfblr >> 16 & 0x1FFF
 }
 
 /// A layer's window: the first column and row and one past the last, in the active area's
@@ -244,6 +321,13 @@ struct Window {
 impl Display {
     pub(crate) fn update(&self, change: impl FnOnce(&mut Scanout)) {
         change(&mut self.0.borrow_mut());
+    }
+
+    /// What each layer reads of memory while the frame runs.
+    pub(crate) fn layer_reads(&self) -> [Option<LayerReads>; 2] {
+        let s = self.0.borrow();
+        let active = Active::of(&s);
+        s.layers.map(|layer| active.reads(&layer))
     }
 
     /// `ram(addr, len)` is the `len` bytes of RAM at `addr`, or `None` if they are not all
