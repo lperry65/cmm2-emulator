@@ -479,3 +479,69 @@ fn a_fresh_rcc_gives_the_rng_the_state_that_the_rng_takes_at_reset() {
     let rcc = Rcc::new(Clock::new());
     assert_eq!(rcc.rng_clock().get(), RngClockState::RESET);
 }
+
+#[test]
+fn the_fmc_kernel_clock_follows_fmcsel_and_pll2() {
+    let rcc = Rcc::new(Clock::new());
+    let fmc = rcc.fmc_clock();
+    assert_eq!(fmc.hz(), 240_000_000, "rcc_hclk3 after a reset");
+    let mut m = MemoryMap::new();
+    m.map_peripheral(RCC_BASE, RCC_SIZE, Box::new(rcc)).unwrap();
+    let write = |m: &mut MemoryMap, offset: u32, value: u32| m.write32(RCC_BASE + offset, value);
+    // as 7.00.00RC6 does it: the crystal, DIVM2 1, DIVN2 120, DIVR2 4, then FMCSEL = pll2_r
+    write(&mut m, 0x28, 2 | 1 << 12);
+    write(&mut m, 0x2C, 1 << 21);
+    write(&mut m, 0x38, 0x030F_1E77);
+    write(&mut m, 0x4C, 2);
+    assert_eq!(fmc.hz(), 0, "PLL2 is off");
+    write(&mut m, 0x00, 1 << 26);
+    assert_eq!(fmc.hz(), 240_000_000);
+    write(&mut m, 0x00, 0);
+    write(&mut m, 0x38, 0x030F_1E3B);
+    write(&mut m, 0x00, 1 << 26);
+    assert_eq!(fmc.hz(), 120_000_000);
+    // the other sources are not worked out
+    write(&mut m, 0x4C, 1);
+    assert_eq!(fmc.hz(), 0);
+}
+
+/// The crystal, DIVM2 1 and DIVR2 on, PLL2 as `divider` says, and the FMC on PLL2's R.
+fn fmc_on_pll2(m: &mut MemoryMap, divider: u32) {
+    for (offset, value) in [
+        (0x28, 2 | 1 << 12),
+        (0x2C, 1 << 21),
+        (0x38, divider),
+        (0x4C, 2),
+        (0x00, 1 << 26),
+    ] {
+        m.write32(RCC_BASE + offset, value);
+    }
+}
+
+#[test]
+fn a_reset_puts_the_fmc_back_on_the_bus_clock() {
+    let rcc = Rcc::new(Clock::new());
+    let fmc = rcc.fmc_clock();
+    let mut m = MemoryMap::new();
+    m.map_peripheral(RCC_BASE, RCC_SIZE, Box::new(rcc)).unwrap();
+    // DIVN2 120, DIVR2 8
+    fmc_on_pll2(&mut m, 0x070F_1E77);
+    assert_eq!(fmc.hz(), 120_000_000);
+    m.reset_peripherals(ResetCause::Software);
+    assert_eq!(fmc.hz(), 240_000_000);
+}
+
+#[test]
+fn pll2s_fraction_counts_while_it_is_enabled() {
+    let rcc = Rcc::new(Clock::new());
+    let fmc = rcc.fmc_clock();
+    let mut m = MemoryMap::new();
+    m.map_peripheral(RCC_BASE, RCC_SIZE, Box::new(rcc)).unwrap();
+    // DIVN2 100, DIVR2 4, and a fraction of one half in FRACN2
+    m.write32(RCC_BASE + 0x3C, 4096 << 3);
+    fmc_on_pll2(&mut m, 0x030F_1E63);
+    assert_eq!(fmc.hz(), 200_000_000, "PLL2FRACEN is off");
+    // PLL2FRACEN with DIVR2EN
+    m.write32(RCC_BASE + 0x2C, 1 << 21 | 1 << 4);
+    assert_eq!(fmc.hz(), 201_000_000);
+}

@@ -433,11 +433,27 @@ struct Run {
 /// interrupt's. No instruction between the two reads costs more than this.
 const SLACK: u64 = 20;
 
-/// Whether a figure is what the runs and its rule give. Its six numbers have to be the lowest,
-/// the middle and the highest of the runs of N turns, and then of 2N. The lowest of 2N less the
-/// lowest of N has to be the rule: to the cycle where neither of the two met an interrupt, and
-/// where one did it is off the rule by what the interrupts took.
-fn as_the_rule(figure: &Figure, runs: &[Run]) -> bool {
+/// The lines that miss in a figure's difference, the least and the most, as a part of the lines of
+/// a run of N turns, for a cached block of 64 KB or more. Such a block is four times the cache or
+/// more. A pass over it meets each line once, so it can hit only what the cache held when it
+/// began, at most 4 lines of each set's 16 or more: at least 3 lines in 4 miss, at most all. A
+/// figure is a run of 2N less a run of N, and the two may find the cache in different states, so
+/// their difference has at least 2 x 3/4 - 1 of N's lines and at most 2 - 3/4 of them.
+const MISSED: (f64, f64) = (0.5, 1.25);
+
+/// The same for a cached block over 4 KB and under 64 KB, as a part of the most that a run of N
+/// turns can wait: the cache may hold any of it or none of it for either run. The run of N turns
+/// may miss all through and the run of 2N hit all through, or the run of 2N, twice as long, miss
+/// all through and the run of N hit all through.
+const MAY_BE_HELD: (i64, i64) = (-1, 2);
+
+/// Whether a figure is what the runs, its rule and the memory's waits give. Its six numbers have
+/// to be the lowest, the middle and the highest of the runs of N turns, and then of 2N. The lowest
+/// of 2N less the lowest of N has to be the rule and the waits: where there is nothing to wait
+/// for, the rule to the cycle where neither of the two met an interrupt, and where one did it is
+/// off by what the interrupts took. Where there is, the waits lie between `waits`, the least and
+/// the most.
+fn as_the_rule(figure: &Figure, runs: &[Run], waits: (i64, i64)) -> bool {
     let cycles = cycles(&figure.kernel, figure.stride, figure.ops);
     // The runs are N and 2N in turn. Of two that took as long, the less disturbed comes first.
     let sorted = |first| {
@@ -452,7 +468,7 @@ fn as_the_rule(figure: &Figure, runs: &[Run]) -> bool {
     let slack = SLACK * (once[0].taken + twice[0].taken);
     figure.once == picked(&once)
         && figure.twice == picked(&twice)
-        && over.abs_diff(interrupts) <= slack
+        && (waits.0 - slack as i64..=waits.1 + slack as i64).contains(&(over - interrupts))
 }
 
 #[test]
@@ -484,7 +500,8 @@ fn a_figure_is_held_to_its_rule_and_to_what_the_interrupts_took() {
         once: [0, 7, 15].map(|i| 4000 + once + i),
         twice: [0, 7, 15].map(|i| 4000 + once + over + i),
     };
-    let holds = |over, once, twice| as_the_rule(&figure(over, once), &runs(over, once, twice));
+    let holds =
+        |over, once, twice| as_the_rule(&figure(over, once), &runs(over, once, twice), (0, 0));
     assert!(holds(4000, 0, 0));
     assert!(!holds(4001, 0, 0));
     assert!(holds(3900, 900, 800), "a costlier interrupt in the N run");
@@ -493,9 +510,224 @@ fn a_figure_is_held_to_its_rule_and_to_what_the_interrupts_took() {
         let mut wrong = figure(4000, 0);
         [&mut wrong.once, &mut wrong.twice][group][which] += 1;
         assert!(
-            !as_the_rule(&wrong, &runs(4000, 0, 0)),
+            !as_the_rule(&wrong, &runs(4000, 0, 0), (0, 0)),
             "number {which} of group {group} is not the run's"
         );
+    }
+}
+
+#[test]
+fn a_figure_with_memory_to_wait_for_is_held_between_the_least_and_the_most() {
+    let runs: Vec<Run> = (0..32)
+        .map(|i| Run {
+            cycles: 4000 + 4300 * (i % 2),
+            taken: 0,
+            away: 0,
+        })
+        .collect();
+    // 1,000 turns of the empty loop are 4,000 cycles, and these took 300 more
+    let figure = Figure {
+        row: String::new(),
+        kernel: "loop_empty".to_string(),
+        stride: 0,
+        ops: 1000,
+        once: [4000; 3],
+        twice: [8300; 3],
+    };
+    for (waits, holds) in [
+        ((300, 300), true),
+        ((200, 400), true),
+        ((0, 0), false),
+        ((301, 400), false),
+        ((0, 299), false),
+    ] {
+        assert_eq!(as_the_rule(&figure, &runs, waits), holds, "{waits:?}");
+    }
+}
+
+#[test]
+fn a_block_that_the_cache_may_or_may_not_hold_can_cost_either_run_more() {
+    let row = |size| Row {
+        mode: "1.8",
+        kernel: "chase",
+        memory: "flash",
+        size,
+        stride: 32,
+        passes: 0,
+        before: 0,
+    };
+    // 1,024 lines a run of N turns, 20 cycles the most for each: 20,480. The run of N turns may
+    // have missed every line and the run of 2N none, or the run of 2N, twice as long, every line
+    // and the run of N none
+    let (least, most) = waits(&row(16_384), 1024);
+    assert!((least..=most).contains(&30_000), "{least}..={most}");
+    assert!(!(least..=most).contains(&40_961), "{least}..={most}");
+    assert_eq!((least, most), (-20_480, 40_960));
+    // a small block is in the cache for both, and one far too large for both is not
+    assert_eq!(waits(&row(1024), 1024), (0, 0));
+    assert!(waits(&row(65_536), 1024).0 > 0);
+}
+
+#[test]
+fn a_block_of_memory_that_is_not_cached_is_held_the_same_at_every_size() {
+    let row = |mode, memory, size| Row {
+        mode,
+        kernel: "chase",
+        memory,
+        size,
+        stride: 32,
+        passes: 0,
+        before: 0,
+    };
+    for size in [4096, 8192, 16_384, 32_768, 65_536] {
+        // the AXI RAM's 5 cycles a load, and for the shown SDRAM from a beat to a row and a word
+        let held = |mode, memory| waits(&row(mode, memory, size), 1024);
+        assert_eq!(held("1.8", "axi"), (5_120, 5_120), "{size}");
+        assert_eq!(held("8.12", "shown"), (4_096, 39_936), "{size}");
+    }
+}
+
+#[test]
+fn a_long_load_stream_may_find_more_in_the_cache_for_one_run_than_for_the_other() {
+    let row = |kernel| Row {
+        mode: "1.8",
+        kernel,
+        memory: "flash",
+        size: 65_536,
+        stride: 0,
+        passes: 0,
+        before: 0,
+    };
+    // 2,048 lines a pass, 13 cycles the least and 20 the most for each: what two runs on a board
+    // of this emulator's waited, the run of 2N less the run of N
+    for (kernel, ops, waited) in [("ldrb", 65_536, 19_886), ("ldm8", 2048, 19_645)] {
+        let (least, most) = waits(&row(kernel), ops);
+        assert!(
+            (least..=most).contains(&waited),
+            "{kernel} {least}..={most}"
+        );
+        // half the lines of one pass at the least, and five quarters of them at the most
+        assert_eq!((least, most), (1024 * 13, 2560 * 20), "{kernel}");
+    }
+}
+
+#[test]
+fn a_store_on_a_block_that_does_not_fit_cannot_come_free() {
+    let row = |kernel, memory, size| Row {
+        mode: "1.8",
+        kernel,
+        memory,
+        size,
+        stride: 0,
+        passes: 0,
+        before: 0,
+    };
+    // eight words to the SDRAM are 64 cycles of the bus, and the rule is a fraction of that
+    for memory in ["array", "page"] {
+        // half of 32 bytes at 2 cycles a byte, 1,024 times, less 256 for the buffer and the
+        // 14,848 of the rule
+        assert_eq!(waits(&row("stm8", memory, 65_536), 1024).0, 17_664);
+        assert_eq!(waits(&row("stm8", memory, 4096), 1024).0, 0);
+    }
+    // a byte at a time is slower in the core than on the bus: nothing need be waited
+    assert_eq!(waits(&row("strb", "array", 65_536), 16_384).0, 0);
+    assert_eq!(waits(&row("stm8", "dtcm", 65_536), 1024).0, 0);
+}
+
+/// What the memory can make the operations of a figure wait, the least and the most, in all. The
+/// cycles are what the emulator charges beyond its flat cost of each instruction; the flat cost
+/// is the rule's.
+fn waits(row: &Row, ops: u64) -> (i64, i64) {
+    let (source, destination) = row
+        .memory
+        .split_once('>')
+        .unwrap_or((row.memory, row.memory));
+    let copy = row.kernel.starts_with("copy");
+    let loads =
+        copy || !row.writes() && !row.kernel.ends_with("loop_seq") && row.kernel != "loop_chase";
+    let stores = row.writes();
+    // the memory the program does not cache: the AXI RAM it shows on, and the shared SDRAM
+    let uncached = |memory: &str| memory == "axi" || memory == "shown";
+    // the core's own, or a kernel with no block
+    let free = |memory: &str| memory == "-" || memory == "dtcm";
+    // accesses and bytes of an operation
+    let (accesses, bytes) = match row.kernel {
+        "chase" => (1, 4),
+        "ldrb" | "strb" => (1, 1),
+        "ldrh" | "strh" => (1, 2),
+        "ldrd" | "strd" | "vldr64" | "vstr64" => (2, 8),
+        "ldm8" | "stm8" | "copy_ldm" => (8, 32),
+        _ => (1, 4),
+    };
+    // lines that an operation goes on to
+    let lines = match row.kernel {
+        "chase" => (row.stride as f64 / 32.0).min(1.0),
+        "str_line" => 1.0,
+        _ => bytes as f64 / 32.0,
+    };
+    let (mut least, mut most) = (0.0, 0.0);
+    if loads && !free(source) {
+        if uncached(source) && row.mode == "1.8" {
+            // the AXI RAM's figures of the board, to the word
+            let each = match row.kernel {
+                "ldrb" => 8.3,
+                "ldrh" => 6.3,
+                "ldrd" | "vldr64" => 10.0,
+                "ldm8" | "copy_ldm" => 13.3,
+                _ => 5.0,
+            };
+            least += each;
+            most += each;
+        } else if uncached(source) {
+            // shared SDRAM: at least a beat each; at most, for each, a row opened (16 cycles)
+            // and a word read (22), with the refresh's share
+            least += 4.0 * accesses as f64;
+            most += 39.0 * accesses as f64;
+        } else if row.size > 4096 {
+            // What a line missed makes its loads wait, the least (its first part) and the most
+            // (all four, or the memory's time if that is longer): SDRAM, the first part 51.9
+            // without a row to open, the line 94.7 with one and the way 21.7; flash 13.4 and
+            // three parts of 2; SRAM 15.5, and 22.0 and three parts of 4.
+            let (first, line) = match source {
+                "flash" => (13.0, 20.0),
+                "sram" => (15.0, 35.0),
+                _ => (51.0, 117.0),
+            };
+            if row.size >= 65536 {
+                least += MISSED.0 * lines * first;
+                most += MISSED.1 * lines * line;
+            } else {
+                most += lines * line;
+            }
+        }
+    }
+    let mut floor = 0;
+    if stores && !free(destination) {
+        // a store waits for nothing until the bus is behind. The most it can is what every store
+        // on its own, in a row of its own, takes the SDRAM: 33 cycles a store. A small cached
+        // block is not held to 0 here: loads from flash between the read-in and the kernel can
+        // push lines of it out, and the SDRAM does not allocate on a write, so stores to those
+        // lines go to memory in every pass. The core's own tests hold the exact rule
+        most += 33.0 * accesses as f64;
+        // The bytes take the bus this long whatever the core does: the SDRAM 2 cycles a byte, the
+        // AXI RAM 14.3 for 32. Of a cached block that does not fit, the lines that are held need
+        // not be written back (`MISSED`). The store buffer holds four of at most a line.
+        if row.size >= 65536 {
+            let axi = destination == "axi" || destination == "shown" && row.mode == "1.8";
+            let a_byte = if axi { 14.3 / 32.0 } else { 2.0 };
+            let share = if uncached(destination) { 1.0 } else { MISSED.0 };
+            let on_the_bus = (share * bytes as f64 * a_byte * ops as f64) as u64;
+            floor = on_the_bus.saturating_sub(4 * 32 * 2 + cycles(row.kernel, row.stride, ops));
+        }
+    }
+    let most = (most * ops as f64).ceil() as i64;
+    let least = ((least * ops as f64) as i64).max(floor as i64);
+    // a block that the cache may or may not hold: none of it where it caches neither memory
+    let cached = !(uncached(source) && uncached(destination));
+    if cached && (4097..65_536).contains(&row.size) {
+        (MAY_BE_HELD.0 * most, MAY_BE_HELD.1 * most)
+    } else {
+        (least, most)
     }
 }
 
@@ -1084,8 +1316,14 @@ fn runs_the_timing_programs(firmware: &Firmware, version: &str, name: &str) {
         let wrong: Vec<&Figure> = figures
             .iter()
             .zip(&calls)
-            .filter(|(figure, call)| !as_the_rule(figure, &call.runs))
-            .map(|(figure, _)| figure)
+            .zip(&rows)
+            .filter(|((figure, call), row)| {
+                let (least, most) = waits(row, figure.ops);
+                // the fraction of a cycle carried over is a cycle either way
+                let fraction = i64::from(most > 0);
+                !as_the_rule(figure, &call.runs, (least - fraction, most + fraction))
+            })
+            .map(|((figure, _), _)| figure)
             .collect();
         assert!(wrong.is_empty(), "{} are wrong: {wrong:#?}", wrong.len());
         for (call, row) in calls.iter().zip(&rows) {
@@ -1131,19 +1369,20 @@ fn runs_the_timing_programs(firmware: &Firmware, version: &str, name: &str) {
             "{figure:?}"
         );
     }
-    // A 640 by 480 page, as docs/speed.md has it.
-    for (test, micros) in [
-        ("memory_set", 589),
-        ("memory_copy", 2400),
-        ("page_copy", 2390),
+    // A 640 by 480 page of 16 bits, 614,400 bytes. The bus to the SDRAM takes 2 cycles a byte and
+    // the refresh its share, 2,579 us for the page's writes, and nothing can be quicker than that.
+    // The board took the longer time of each, on 22 December 2026, sharing its SDRAM with the
+    // display, which is not modelled. (docs/speed.md's 589 us and 2,400 us are what the emulator
+    // took with no memory to wait for.)
+    for (test, board) in [
+        ("memory_set", 3542),
+        ("memory_copy", 11_941),
+        ("page_copy", 11_792),
     ] {
         let row = format!("8.12 {test},-,614400,0,1");
         let figure = figures.iter().find(|f| f.row == row).unwrap();
         let took = figure.of_the_operations(1) as u64;
-        assert!(
-            took.abs_diff(micros) * 50 < micros,
-            "{test} takes {took} us"
-        );
+        assert!((2579..=board).contains(&took), "{test} takes {took} us");
     }
 }
 

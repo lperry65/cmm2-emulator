@@ -23,6 +23,8 @@ mod branch;
 mod coproc;
 #[cfg(all(test, not(feature = "armv6m")))]
 mod coprocessor_tests;
+#[cfg(all(test, feature = "has-fp"))]
+mod data_access_tests;
 mod divide;
 #[cfg(test)]
 mod dsp_test_support;
@@ -1140,7 +1142,7 @@ impl Executor for Processor {
         let in_it_block = self.in_it_block();
         self.exception_returned = false;
 
-        match self.execute_internal(instruction) {
+        let cycles = match self.execute_internal(instruction) {
             Err(fault) => {
                 let pc = self.get_pc();
                 self.handle_fault(fault, pc)
@@ -1169,6 +1171,11 @@ impl Executor for Processor {
                 }
                 cycles
             }
+        };
+        // what the instruction's data accesses waited for, a faulting one's completed ones too
+        cycles + {
+            self.data_nth = 0;
+            std::mem::take(&mut self.data_wait)
         }
     }
 }

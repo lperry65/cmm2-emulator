@@ -354,8 +354,8 @@ fn real_firmware_rc6_is_a_known_profile() {
 const B5_IDLE_LOOP_HEADS: [u32; 2] = [0x0807_A7EC, 0x0809_A352];
 const RC6_IDLE_LOOP_HEADS: [u32; 2] = [0x0807_8400, 0x0809_8870];
 
-/// Boots to the second prompt and runs `warm_up` more instructions, well past the measured
-/// entry to the idle loop (measured: prompt + 477,320 on b5, prompt + 643,348 on RC6). Then
+/// Boots to the second prompt and runs `warm_up` more instructions, which is longer than the
+/// wait for a frame that comes before the idle loop. Then
 /// steps a bounded `window` of instructions and requires each loop head at least `min_hits`
 /// times inside it: the loop turns about every 299 instructions and the longest excursion out
 /// of it measured 473, so a machine sitting in the loop passes with room to spare, while one
@@ -400,16 +400,18 @@ fn settles_in_the_idle_loop(
 #[ignore = "needs both firmwares: CMM2_FIRMWARE=<b5 path> CMM2_FIRMWARE_RC6=<rc6 path> \
              cargo test --release -- --ignored"]
 fn real_firmware_settles_in_the_idle_loop() {
-    // The warm-up ends about 1.5 million instructions past the measured entry to the loop.
+    // After the prompt the firmware may wait for the next frame before it enters the loop, and
+    // the warm-up is longer than that wait: on both images the loop is entered within 3.3
+    // million instructions of where the prompt is seen, 1.7 million short of the warm-up.
     // Density of the window, measured over the whole 8-million-instruction run on both
     // images: the shipped window scores 13 and 14 per head (4,000 / ~299 expected ~13.4),
     // and across 1,500 non-overlapping 4,000-step windows the worst score is exactly 10 -
     // the floor below. If this goes red while the machine is settled, raise the window to
     // 8,000 rather than lower the 10: a bigger window keeps the guarantee that three
     // quarters of it was spent cycling the loop, which lowering the count would weaken.
-    settles_in_the_idle_loop(&firmware(), 2_000_000, 4_000, 10, &B5_IDLE_LOOP_HEADS);
+    settles_in_the_idle_loop(&firmware(), 5_000_000, 4_000, 10, &B5_IDLE_LOOP_HEADS);
     let path = std::env::var("CMM2_FIRMWARE_RC6")
         .expect("CMM2_FIRMWARE_RC6 must be set to the path of CMM2_MMBasic_7.00.00RC6.bin");
     let rc6 = cmm2_core::Firmware::load(path).unwrap();
-    settles_in_the_idle_loop(&rc6, 2_000_000, 4_000, 10, &RC6_IDLE_LOOP_HEADS);
+    settles_in_the_idle_loop(&rc6, 5_000_000, 4_000, 10, &RC6_IDLE_LOOP_HEADS);
 }

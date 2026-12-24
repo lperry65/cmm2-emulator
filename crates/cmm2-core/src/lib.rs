@@ -3,6 +3,7 @@
 mod clock;
 mod console;
 mod cpu;
+mod data_side;
 mod display;
 mod ds3231;
 mod firmware;

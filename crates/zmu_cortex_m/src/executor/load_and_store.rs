@@ -18,6 +18,7 @@ use crate::{
         operation::{shift, sign_extend, zero_extend, zero_extend_u16},
         register::{Apsr, BaseReg, Reg},
     },
+    memory::map::MapMemory,
     peripheral::mpu::{AccType, Mpu},
 };
 
@@ -58,44 +59,74 @@ impl Processor {
         Ok(())
     }
 
+    /// Tells the bus of a data access that has been made, and keeps the cycles it says the core
+    /// waited for it, to be charged with the instruction.
+    #[inline(always)]
+    fn told(&mut self, address: u32, bytes: u32, write: bool) {
+        let address = self.map_address(address);
+        // the core's own RAM keeps up with the core
+        if self.sram.in_range(address) {
+            return;
+        }
+        let nth = self.data_nth;
+        let now = self.cycle_count + u64::from(self.data_wait) + u64::from(nth);
+        if let Some(device) = self.device.as_mut() {
+            self.data_wait += device.data_access(address, bytes, write, now, nth);
+            self.data_nth += 1;
+        }
+    }
+
+    fn data_fault(&mut self, fault: Fault, address: u32) -> Fault {
+        self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
+    }
+
     pub(crate) fn read8_data(&mut self, address: u32) -> Result<u8, Fault> {
-        self.read8(address).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        let value = self
+            .read8(address)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 1, false);
+        Ok(value)
     }
 
     pub(crate) fn read16_data(&mut self, address: u32) -> Result<u16, Fault> {
         self.trap_unaligned(address, 1)?;
-        self.read16(address).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        let value = self
+            .read16(address)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 2, false);
+        Ok(value)
     }
 
     pub(crate) fn read32_data(&mut self, address: u32) -> Result<u32, Fault> {
         self.trap_unaligned(address, 3)?;
-        self.read32(address).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        let value = self
+            .read32(address)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 4, false);
+        Ok(value)
     }
 
     pub(crate) fn write8_data(&mut self, address: u32, value: u8) -> Result<(), Fault> {
-        self.write8(address, value).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        self.write8(address, value)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 1, true);
+        Ok(())
     }
 
     pub(crate) fn write16_data(&mut self, address: u32, value: u16) -> Result<(), Fault> {
         self.trap_unaligned(address, 1)?;
-        self.write16(address, value).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        self.write16(address, value)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 2, true);
+        Ok(())
     }
 
     pub(crate) fn write32_data(&mut self, address: u32, value: u32) -> Result<(), Fault> {
         self.trap_unaligned(address, 3)?;
-        self.write32(address, value).map_err(|fault| {
-            self.fault_with_status(fault, FaultStatusContext::with_fault_address(address))
-        })
+        self.write32(address, value)
+            .map_err(|f| self.data_fault(f, address))?;
+        self.told(address, 4, true);
+        Ok(())
     }
 }
 

@@ -113,8 +113,11 @@ pub fn fat32_image(name: &str) -> Vec<u8> {
     std::fs::File::create(&path)
         .and_then(|file| file.set_len(64 << 20))
         .unwrap();
+    // without --invariant the time of day is in the volume's serial number and its label's date,
+    // and the firmware then runs a few cycles differently from one image to the next: enough to
+    // change what the data cache holds later, and with it what a program's timing measures
     let made = std::process::Command::new("mkfs.vfat")
-        .args(["-F", "32", "-n", "CMM2"])
+        .args(["-F", "32", "-n", "CMM2", "--invariant"])
         .arg(&path)
         .output();
     let image = match made {

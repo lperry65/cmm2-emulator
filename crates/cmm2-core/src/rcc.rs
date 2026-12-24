@@ -1,15 +1,17 @@
 //! The reset and clock controller. The clocks start instantly: the firmware only waits for
 //! the ready flags, so they read as set as soon as what they wait for is switched on.
 //!
-//! One clock is worked out from the registers: PLL3's R output, which is the LTDC's pixel
-//! clock. The firmware sets it for each video mode, so the frame timing follows from it. The
-//! other PLL outputs are only stored. PLL3 only locks (PLL3RDY) when the reference and the VCO
-//! are in the chip's ranges; otherwise it has no clock and never becomes ready.
+//! Two clocks are worked out from the registers: PLL3's R output, which is the LTDC's pixel
+//! clock, and the FMC's kernel clock, which is PLL2's R output or the bus clock and sets the
+//! speed of the SDRAM. The firmware sets PLL3 for each video mode, so the frame timing follows
+//! from it. The other PLL outputs are only stored. PLL3 only locks (PLL3RDY) when the reference
+//! and the VCO are in the chip's ranges; otherwise it has no clock and never becomes ready. PLL2
+//! out of range has no clock either, but its ready flag follows its on bit.
 //!
 //! The RNG's clock gate, reset and kernel clock are also worked out here and handed to the RNG
 //! (see docs/rng.md).
 
-use crate::clock::Clock;
+use crate::clock::{CORE_HZ, Clock};
 use crate::peripheral::{ResetCause, StubRegisters};
 use crate::registers::{Registers, WordAccess, follow};
 use crate::svd::Svd;
@@ -29,6 +31,9 @@ const PLLCKSELR: u32 = 0x28;
 const PLLCFGR: u32 = 0x2C;
 const PLL3DIVR: u32 = 0x40;
 const PLL3FRACR: u32 = 0x44;
+const PLL2DIVR: u32 = 0x38;
+const PLL2FRACR: u32 = 0x3C;
+const D1CCIPR: u32 = 0x4C;
 const D2CCIP2R: u32 = 0x54;
 const BDCR: u32 = 0x70;
 const CSR: u32 = 0x74;
@@ -51,6 +56,7 @@ const READY_FOLLOWS_ON: [(u32, u32); 7] = [
 // RCC_CR: the board reads these as set whatever the on bits say.
 const HSIDIVF: u32 = 1 << 5;
 const PLL3ON: u32 = 1 << 28; // RCC_CR
+const PLL2ON: u32 = 1 << 26; // RCC_CR
 const PLL3RDY: u32 = 1 << 29; // RCC_CR
 const D1CKRDY: u32 = 1 << 14;
 const D2CKRDY: u32 = 1 << 15;
@@ -90,16 +96,25 @@ fn rng_kernel_hz(sel: u32, cr: u32, bdcr: u32, csr: u32) -> u64 {
     }
 }
 
-/// The board's crystal. PLL3 is fed from it, and the PLL sources the board does not use (the
-/// internal oscillators) are not modelled.
+/// The bus clock, rcc_hclk3, which the FMC has after a reset. The firmware leaves it at half
+/// the core clock; the bus prescalers are not modelled.
+const HCLK3_HZ: u64 = CORE_HZ / 2;
+
+/// The board's crystal. PLL2 and PLL3 are fed from it, and the PLL sources the board does not use
+/// (the internal oscillators) are not modelled.
 const HSE_HZ: u64 = 8_000_000;
 const PLLSRC_HSE: u32 = 2; // RCC_PLLCKSELR, bits 1:0
 const PLL3FRACEN: u32 = 1 << 8; // RCC_PLLCFGR
 const PLL3VCOSEL: u32 = 1 << 9; // RCC_PLLCFGR
 const DIVR3EN: u32 = 1 << 24; // RCC_PLLCFGR
 const DIVM3_BITS: u32 = 0x3F << 20; // RCC_PLLCKSELR
+const PLL2FRACEN: u32 = 1 << 4; // RCC_PLLCFGR
+const PLL2VCOSEL: u32 = 1 << 5; // RCC_PLLCFGR
+const DIVR2EN: u32 = 1 << 21; // RCC_PLLCFGR
+// The registers that the FMC's kernel clock depends on.
+const FMC_INPUTS: [u32; 6] = [CR, PLLCKSELR, PLLCFGR, PLL2DIVR, PLL2FRACR, D1CCIPR];
 const PLLSRC_BITS: u32 = 3; // RCC_PLLCKSELR
-const ANY_PLL_ON: u32 = PLL1ON | 1 << 26 | PLL3ON; // RCC_CR
+const ANY_PLL_ON: u32 = PLL1ON | PLL2ON | PLL3ON; // RCC_CR
 // RCC_PLLCFGR: DIVR3EN, DIVQ3EN, DIVP3EN, PLL3RGE and PLL3VCOSEL, not PLL3FRACEN.
 const PLL3_CONFIG_BITS: u32 = 7 << 22 | 3 << 10 | PLL3VCOSEL;
 // The registers that PLL3's R output depends on.
@@ -143,6 +158,20 @@ impl PixelClock {
     }
 }
 
+/// The FMC's kernel clock in Hz, or 0 while it has none that is worked out.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FmcClock(std::rc::Rc<std::cell::Cell<u64>>);
+
+impl FmcClock {
+    pub(crate) fn hz(&self) -> u64 {
+        self.0.get()
+    }
+
+    pub(crate) fn set(&self, hz: u64) {
+        self.0.set(hz);
+    }
+}
+
 /// Plain registers with the SVD reset values, except for the status bits that the hardware
 /// computes. Those are worked out on every read and ignore what is written to them.
 ///
@@ -157,6 +186,7 @@ pub struct RccRegisters {
     rsr: u32,
     pixel_clock: PixelClock,
     rng_clock: RngClock,
+    fmc_clock: FmcClock,
 }
 
 /// What PLL3's VCO comes to, for the source and dividers the firmware has set.
@@ -190,35 +220,32 @@ const MEDIUM_VCO_HZ: std::ops::RangeInclusive<u128> = 150_000_000..=420_000_000;
 impl RccRegisters {
     fn pll3_vco(&mut self) -> Vco {
         let (cksel, cfgr) = (self.stored.read(PLLCKSELR), self.stored.read(PLLCFGR));
-        if cksel & 3 != PLLSRC_HSE {
-            return Vco::NotModelled;
-        }
-        let divm = u128::from(cksel >> 20 & 0x3F);
-        // DIVM3 of 0 switches the PLL off. The reference is HSE / DIVM3, so its range is a range
-        // on HSE, compared with the range times DIVM3 instead of dividing.
-        let hse = u128::from(HSE_HZ);
-        let medium = cfgr & PLL3VCOSEL != 0;
-        let reference = if medium {
-            MEDIUM_REFERENCE_HZ
-        } else {
-            WIDE_REFERENCE_HZ
+        let divn = self.stored.read(PLL3DIVR);
+        vco(
+            cksel,
+            cksel >> 20 & 0x3F,
+            divn,
+            self.sh_reg,
+            cfgr & PLL3VCOSEL != 0,
+        )
+    }
+
+    /// PLL2's VCO. Its fraction is read as it stands while PLL2FRACEN is set; the latch that
+    /// PLL3 has for it is not modelled.
+    fn pll2_vco(&mut self) -> Vco {
+        let (cksel, cfgr) = (self.stored.read(PLLCKSELR), self.stored.read(PLLCFGR));
+        let divn = self.stored.read(PLL2DIVR);
+        let frac = match cfgr & PLL2FRACEN {
+            0 => 0,
+            _ => self.stored.read(PLL2FRACR) >> 3 & 0x1FFF,
         };
-        if divm == 0
-            || hse < reference.start().max(REFERENCE_HZ.start()) * divm
-            || hse > reference.end().min(REFERENCE_HZ.end()) * divm
-        {
-            return Vco::OutOfRange;
-        }
-        let divn = u128::from(self.stored.read(PLL3DIVR) & 0x1FF) + 1;
-        let frac = u128::from(self.sh_reg);
-        // HSE / DIVM3 x (DIVN3 + FRACN3 / 8192), with the 8192 and DIVM3 kept apart. The field
-        // holds DIVN3 less 1. The fraction is the one latched in SH_REG.
-        let (hz, per) = (u128::from(HSE_HZ) * (divn << 13 | frac), divm << 13);
-        let range = if medium { MEDIUM_VCO_HZ } else { WIDE_VCO_HZ };
-        if hz < range.start() * per || hz > range.end() * per {
-            return Vco::OutOfRange;
-        }
-        Vco::Hz { hz, per }
+        vco(
+            cksel,
+            cksel >> 12 & 0x3F,
+            divn,
+            frac,
+            cfgr & PLL2VCOSEL != 0,
+        )
     }
 
     /// The bits of the register at `offset` that a write cannot change now (RM0433: DIVM3, and
@@ -241,15 +268,26 @@ impl RccRegisters {
 
     /// PLL3's R output: the VCO divided by DIVR3.
     fn pll3_r_hz(&mut self) -> u64 {
-        let (cr, cfgr) = (self.stored.read(CR), self.stored.read(PLLCFGR));
-        let Vco::Hz { hz, per } = self.pll3_vco() else {
-            return 0;
+        let on = self.stored.read(CR) & PLL3ON != 0 && self.stored.read(PLLCFGR) & DIVR3EN != 0;
+        let vco = self.pll3_vco();
+        r_output(vco, on, self.stored.read(PLL3DIVR))
+    }
+
+    fn pll2_r_hz(&mut self) -> u64 {
+        let on = self.stored.read(CR) & PLL2ON != 0 && self.stored.read(PLLCFGR) & DIVR2EN != 0;
+        let vco = self.pll2_vco();
+        r_output(vco, on, self.stored.read(PLL2DIVR))
+    }
+
+    /// The FMC's kernel clock, from D1CCIPR.FMCSEL. The outputs of PLL1 and per_ck are not
+    /// worked out, so those sources give no clock.
+    fn update_fmc_clock(&mut self) {
+        let hz = match self.stored.read(D1CCIPR) & 3 {
+            0 => HCLK3_HZ,
+            2 => self.pll2_r_hz(),
+            _ => 0,
         };
-        if cr & PLL3ON == 0 || cfgr & DIVR3EN == 0 {
-            return 0;
-        }
-        let divr = u128::from(self.stored.read(PLL3DIVR) >> 24 & 0x7F) + 1;
-        (hz / (per * divr)) as u64
+        self.fmc_clock.set(hz);
     }
 
     fn update_pixel_clock(&mut self) {
@@ -261,6 +299,51 @@ impl RccRegisters {
     fn update_rng_clock(&mut self) {
         self.rng_clock.set(rng_state(&mut self.stored));
     }
+}
+
+/// What a PLL's VCO comes to: `divm` is its input divider, `divn` its DIVR register and `frac`
+/// its fraction, of 8192.
+fn vco(cksel: u32, divm: u32, divn: u32, frac: u32, medium: bool) -> Vco {
+    if cksel & PLLSRC_BITS != PLLSRC_HSE {
+        return Vco::NotModelled;
+    }
+    let divm = u128::from(divm);
+    // DIVM of 0 switches the PLL off. The reference is HSE / DIVM, so its range is a range on
+    // HSE, compared with the range times DIVM instead of dividing.
+    let hse = u128::from(HSE_HZ);
+    let reference = if medium {
+        MEDIUM_REFERENCE_HZ
+    } else {
+        WIDE_REFERENCE_HZ
+    };
+    if divm == 0
+        || hse < reference.start().max(REFERENCE_HZ.start()) * divm
+        || hse > reference.end().min(REFERENCE_HZ.end()) * divm
+    {
+        return Vco::OutOfRange;
+    }
+    // HSE / DIVM x (DIVN + FRACN / 8192), with the 8192 and DIVM kept apart. The field holds
+    // DIVN less 1.
+    let divn = u128::from(divn & 0x1FF) + 1;
+    let (hz, per) = (hse * (divn << 13 | u128::from(frac)), divm << 13);
+    let range = if medium { MEDIUM_VCO_HZ } else { WIDE_VCO_HZ };
+    if hz < range.start() * per || hz > range.end() * per {
+        return Vco::OutOfRange;
+    }
+    Vco::Hz { hz, per }
+}
+
+/// A PLL's R output, 0 while it has none: the VCO divided by DIVR, which is in bits 30:24 of its
+/// DIVR register.
+fn r_output(vco: Vco, on: bool, divr_register: u32) -> u64 {
+    let Vco::Hz { hz, per } = vco else {
+        return 0;
+    };
+    if !on {
+        return 0;
+    }
+    let divr = u128::from(divr_register >> 24 & 0x7F) + 1;
+    (hz / (per * divr)) as u64
 }
 
 /// What the RNG's clocks and reset are, from the registers.
@@ -327,6 +410,9 @@ impl Registers for RccRegisters {
             if RNG_INPUTS.contains(&offset) {
                 self.update_rng_clock();
             }
+            if FMC_INPUTS.contains(&offset) {
+                self.update_fmc_clock();
+            }
         }
     }
 
@@ -342,6 +428,7 @@ impl Registers for RccRegisters {
         };
         self.update_pixel_clock();
         self.update_rng_clock();
+        self.update_fmc_clock();
     }
 }
 
@@ -351,18 +438,26 @@ impl Rcc {
     pub fn new(clock: Clock) -> Rcc {
         let mut stored = StubRegisters::with_reset_values(RCC_BASE, Svd::stm32h743());
         let rng_clock = RngClock::new(clock.clone(), rng_state(&mut stored));
+        let fmc_clock = FmcClock::default();
+        fmc_clock.set(HCLK3_HZ);
         WordAccess::wrap(RccRegisters {
             stored,
             sh_reg: 0,
             rsr: POWER_ON_FLAGS,
             pixel_clock: PixelClock::new(clock),
             rng_clock,
+            fmc_clock,
         })
     }
 
     /// The RNG's clocks and reset, for the RNG to run by.
     pub(crate) fn rng_clock(&self) -> RngClock {
         self.inner().rng_clock.clone()
+    }
+
+    /// The FMC's kernel clock, for the data side to work the SDRAM's timing from.
+    pub(crate) fn fmc_clock(&self) -> FmcClock {
+        self.inner().fmc_clock.clone()
     }
 
     /// The pixel clock, for the LTDC to run its frame by.

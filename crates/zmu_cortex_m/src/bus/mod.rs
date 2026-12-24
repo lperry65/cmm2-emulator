@@ -49,6 +49,21 @@ pub trait Bus {
     /// overrides it; everything else keeps this, which does nothing. A bus that wraps another one
     /// must forward it, or the wrapped one is never told and nothing says so.
     fn code_written(&mut self, _addr: u32, _len: u32) {}
+
+    /// Told of each data access that an instruction has made, but for those of the core's own
+    /// RAM, which keeps up with it, and asked for the cycles the core waits beyond what the
+    /// instruction charges. `now` is the cycle at which this access is made: the cycle count of
+    /// the instruction's start, a cycle for each access the instruction made before (`nth` of
+    /// them: a load or store multiple moves a register a cycle) and the waits of those. The
+    /// waits of one instruction are added up and charged with it. An access that faults is not
+    /// told. The default is 0. A bus that wraps another one must forward it.
+    fn data_access(&mut self, _addr: u32, _bytes: u32, _write: bool, _now: u64, _nth: u32) -> u32 {
+        0
+    }
+
+    /// Told of each value CCR takes, by a write or by a reset, as the caches it switches are the
+    /// embedder's. A bus that wraps another one must forward it.
+    fn ccr_written(&mut self, _ccr: u32) {}
 }
 
 impl Bus for Processor {
@@ -251,6 +266,9 @@ impl Bus for Processor {
                 #[cfg(not(feature = "armv6m"))]
                 {
                     self.ccr = value;
+                    if let Some(device) = self.device.as_mut() {
+                        device.ccr_written(value);
+                    }
                 }
                 #[cfg(feature = "armv6m")]
                 let _ = value;

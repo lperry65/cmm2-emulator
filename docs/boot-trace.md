@@ -248,8 +248,9 @@ and `0x08120000` (the program area).
 
 This was the plan after the first run. The power controller, the reset and clock controller, the
 RTC, the flash controller, USART1 and the RNG (issue 22, closed) were built as listed. The
-cache maintenance registers are not modelled and the boot does not need them (see the table
-above).
+cache maintenance registers were not modelled then, and the boot does not need them (see the
+table above). The data cache's maintenance registers are modelled now, for the timing of loads
+and stores; the instruction cache's invalidate is not.
 
 - The boot is steady and cheap until the first wait: about 225,000 instructions, 211,000 of them
   plain data copying.
@@ -366,6 +367,11 @@ I measured both target images with the RNG seeded (`cmm2_memory_with_rng_seed`, 
 ran the scripted first-boot dialogue to the second boot's prompt, and then recorded the PC and
 every peripheral access instruction by instruction for 8 million instructions. No wall clock is
 involved and the runs repeat.
+
+The instruction numbers below are from before loads and stores cost the time of their memory.
+The wait for a frame that the post-prompt work can meet, up to 13.3 ms, depends on where in the
+frame the prompt falls, so the instruction at which the loop is entered moves with the timing:
+on b5 it has been about 3.1 million instructions after the prompt.
 
 **7.00.00b5.** The prompt is seen at instruction 611,000,000 (the harness checks the output in
 1-million-instruction slices, so the prompt itself lands up to a million before that). The

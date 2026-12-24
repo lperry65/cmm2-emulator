@@ -83,6 +83,9 @@ impl Processor {
         self.scr = 0;
         // STKALIGN resets to an IMPLEMENTATION DEFINED value, Arm recommends 1 (B3.2, p. B3-605)
         self.ccr = crate::CCR_RESET;
+        if let Some(device) = self.device.as_mut() {
+            device.ccr_written(crate::CCR_RESET);
+        }
         self.dwt_ctrl = 0x4000_0000;
         self.exceptions_reset();
         self.reset_scb_fault_state();

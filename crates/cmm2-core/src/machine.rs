@@ -1,6 +1,10 @@
 //! The machine as the firmware sees it: which model sits where. The models that exist are
 //! mapped here; everything else in the peripheral space is a register stub.
 
+use crate::data_side::{
+    FMC_SDRAM_BASE, FMC_SDRAM_SIZE, MAINTENANCE_BASE, MAINTENANCE_SIZE, SYSTEM_ID_BASE,
+    SYSTEM_ID_SIZE, SdramController, SystemControl,
+};
 use crate::flash::{FLASH_REGS_BASE, FLASH_REGS_SIZE, FlashController};
 use crate::gpio::{GPIO_BASE, GPIO_PORT_SIZE, GPIO_PORTS, Gpio};
 use crate::irq::Irqs;
@@ -34,6 +38,27 @@ fn build_memory(irqs: &Irqs, rng_seed: Option<u64>) -> MemoryMap {
     let rcc = Rcc::new(memory.clock());
     let pixel_clock = rcc.pixel_clock();
     let rng_clock = rcc.rng_clock();
+    let data_side = memory.data_side();
+    data_side.set_fmc_clock(rcc.fmc_clock());
+    memory
+        .map_peripheral(
+            FMC_SDRAM_BASE,
+            FMC_SDRAM_SIZE,
+            Box::new(SdramController::new(data_side.clone())),
+        )
+        .expect("FMC window is clear of RAM");
+    for (base, size) in [
+        (SYSTEM_ID_BASE, SYSTEM_ID_SIZE),
+        (MAINTENANCE_BASE, MAINTENANCE_SIZE),
+    ] {
+        memory
+            .map_peripheral(
+                base,
+                size,
+                Box::new(SystemControl::new(base, data_side.clone())),
+            )
+            .expect("system control windows are clear of RAM");
+    }
     memory
         .map_peripheral(RCC_BASE, RCC_SIZE, Box::new(rcc))
         .expect("RCC window is clear of RAM");

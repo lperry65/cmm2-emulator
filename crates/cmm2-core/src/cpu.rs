@@ -20,6 +20,7 @@ use zmu_cortex_m::executor::Executor;
 use zmu_cortex_m::peripheral::nvic::NVIC;
 
 use crate::clock::Clock;
+use crate::data_side::DataSide;
 use crate::ds3231::OffsetError;
 use crate::firmware::{FLASH_BASE, FLASH_SIZE, Firmware};
 use crate::flash_ops::{FlashOp, FlashOps};
@@ -474,8 +475,10 @@ fn core_register(addr: u32) -> bool {
 }
 
 /// The memory map as the core's external bus. The core keeps the flash and the DTCM itself
-/// and sends everything else here. Unmapped accesses are logged by the map, never faulted.
-struct Bridge(Rc<RefCell<MemoryMap>>);
+/// and sends everything else here. Unmapped accesses are logged by the map, never faulted. The
+/// core tells it of each data access of the memories that are not its own too, and of CCR, which
+/// go to the map's data side.
+struct Bridge(Rc<RefCell<MemoryMap>>, DataSide);
 
 impl Bus for Bridge {
     fn read32(&mut self, addr: u32) -> Result<u32, fault::Fault> {
@@ -507,6 +510,14 @@ impl Bus for Bridge {
 
     fn code_written(&mut self, addr: u32, len: u32) {
         self.0.borrow_mut().flash_written(addr, len);
+    }
+
+    fn data_access(&mut self, addr: u32, bytes: u32, write: bool, now: u64, nth: u32) -> u32 {
+        self.1.access(addr, bytes, write, now, nth)
+    }
+
+    fn ccr_written(&mut self, ccr: u32) {
+        self.1.set_ccr(ccr);
     }
 
     fn in_range(&self, addr: u32) -> bool {
@@ -551,6 +562,7 @@ impl Cpu {
         let pc = memory.pc_cell();
         let flash_ops = memory.flash_ops();
         let clock = memory.clock();
+        let data_side = memory.data_side();
         let memory = Rc::new(RefCell::new(memory));
 
         let mut flash = vec![0xFF; FLASH_SIZE];
@@ -561,7 +573,7 @@ impl Cpu {
         // Decoding the last halfword of flash reads past its end, so the cache is built
         // before the bus is attached, or that read would show up in the map's log.
         processor.cache_instructions();
-        processor.device(Some(Box::new(Bridge(memory.clone()))));
+        processor.device(Some(Box::new(Bridge(memory.clone(), data_side))));
         processor.fault_trap_mode(FaultTrapMode::all());
         processor.cpuid = CPUID;
         boot(&mut processor)?;

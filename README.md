@@ -32,7 +32,9 @@ What does not work yet, or is incomplete:
 
 - Speed: the host is too slow for the machine's clock, so Galactic Raiders is far too slow to
   play. The plan is an x86-64 JIT ([issue 74](https://github.com/lperry65/cmm2-emulator/issues/74)).
-- Memory wait states ([issue 65](https://github.com/lperry65/cmm2-emulator/issues/65)).
+- Timing: loads and stores wait for the memory they reach, but instruction fetches and the
+  instructions' own costs are not the board's yet
+  ([issue 65](https://github.com/lperry65/cmm2-emulator/issues/65)).
 - Other peripherals: the USB mouse and gamepad, SPI3 for the SD card, and sound (the DAC) are
   not done.
 - Firmware versions other than 7.00.00b5 and 7.00.00RC6 have no settings layout yet

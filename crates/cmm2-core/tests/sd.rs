@@ -189,3 +189,15 @@ fn real_firmware_says_the_card_is_not_present_with_no_card() {
     let (files, _) = type_keys(&mut cpu, &console, "FILES\r");
     assert!(files.contains("SD card not present"), "{files:?}");
 }
+
+#[test]
+#[ignore = "needs mkfs.vfat (the dosfstools package)"]
+fn a_card_image_is_the_same_whenever_it_is_made() {
+    let first = fat32_image("first");
+    // past the second in which the first was made
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(
+        fat32_image("second") == first,
+        "the time of day is in the image"
+    );
+}

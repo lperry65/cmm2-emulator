@@ -12,6 +12,10 @@ was imported unchanged first, and my changes went in as a separate commit.
 
 The firmware needs a few things zmu does not do, so I changed the following.
 
+- Data accesses and CCR: the bus is told of every access that a load or store instruction
+  makes outside the core's own RAM, and can say how many cycles the core waits for it, which
+  are charged with the instruction (`Bus::data_access`). It is told of each write and reset of
+  CCR too (`Bus::ccr_written`). Exception stacking and lazy floating-point saving are not told.
 - Flash base address: the flash memory can now sit at a base address (`FlashMemory::new_at`,
   `Processor::flash_memory_at`), and instruction caching and fetching use that base, so the ITCM
   region is reachable.

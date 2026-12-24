@@ -7,8 +7,8 @@ pub const CORE_HZ: u64 = 480_000_000;
 /// The machine's time, for the peripherals that count: the core's cycle count, which the CPU
 /// publishes before each instruction. A cheap handle: clones share the value.
 ///
-/// The count is an estimate, about 2.2 cycles per instruction on this firmware, not cycle
-/// exact. It is 0 until a CPU is attached.
+/// The count is an estimate, not cycle exact: a flat cost for each instruction, and the time
+/// that the memory makes a load or a store wait. It is 0 until a CPU is attached.
 ///
 /// A peripheral that has to act while nothing is touching it (to raise an interrupt) asks to
 /// be woken at a cycle. The CPU checks before each instruction whether that cycle has come.

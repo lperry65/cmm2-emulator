@@ -212,14 +212,51 @@ Ubuntu). Windows is planned (issue 75): several parts of the front end are Unix-
 signal handling, the terminal's raw mode, file locks and `/proc`), and the SDL2 build and a
 Windows CI job are not done. The JIT design has to weigh portability for the same reason.
 
+## Memory timing
+
+A load or a store costs what the memory it reaches costs (issue 65, in part). The protection table
+as the firmware writes it says what is cached; the data cache is modelled by its tags, with the
+way that a full set gives up picked by one counter for the whole cache; a line arrives in four
+parts, the wanted one first, and the next line is started when the memory is done with the one
+before. The SDRAM's time for a line comes from its controller's registers and clock, with one
+measured figure for the way from the core and back; flash's and SRAM's are measured on the board.
+Values never change, only time. The code is in
+`crates/cmm2-core/src/data_side.rs`, and its tests compare the model, fed at the board's own pace,
+with what `tools/timing` measured on the board, row by row, naming the rows that stay out. Not
+among those rows: the loops and the DTCM, the copies from one block to another, blocks of 4 KB
+and less, the loads of AXI RAM, the shown page, and in `MODE 8,12` all but the SRAM.
+
+The whole programs do not agree with the board yet, because the instructions' own costs are still
+flat. Not modelled:
+
+- the instruction fetch and the instruction cache;
+- lines that the core fetches ahead on a wrong guess (most likely a load begun past the end of a
+  loop, which I have not proved); without them a block that fits in the cache can miss for longer
+  than on the board;
+- the display's share of the SDRAM, which in `MODE 8,12` makes the board's memory about twice as
+  slow as here;
+- exception stacking and unstacking, the lazy saving of the floating-point registers and the
+  vector reads, which wait for nothing;
+- DMA, and `DSB` waiting for the stores still on their way;
+- a load on its own from the AXI RAM, which costs more than one in a stream;
+- the way from the core to the SDRAM and back, for a load that is not cached;
+- SRAM4, the backup RAM, and SRAM or flash that is not cached, which cost nothing; SRAM3 is given
+  the figures of SRAM1 and 2;
+- the cost of a store to a held line by its size and by where it goes: on the board, a word
+  stored to each line of a held 4 KB block takes about twice what it takes on the DTCM, and
+  byte and halfword stores take about half; the emulator charges all of them the same;
+- dynamic read allocate mode (which `ACTLR.DISRAMODE` turns off): on a long run of stores that
+  miss, the core can stop allocating lines; here it always allocates;
+- PLL2's fraction latch.
+
 ## Known gaps
 
 The open issues, listed at 208c7fb and corrected since for the ones that have closed, from
 `gh issue list --state open --limit 100`:
 
 - Speed and timing: 74 (the JIT), 15 (the speed of the machine's bus path), 16 (zmu fidelity gaps
-  found while integrating), 65 (memory wait states), 72 (WFI never sleeps), 76 (timer clocks do
-  not follow the RCC).
+  found while integrating), 65 (memory wait states: data accesses are timed, see "Memory
+  timing"), 72 (WFI never sleeps), 76 (timer clocks do not follow the RCC).
 - The CPU core: 59 (zmu follow-ups after dec44de, to check against the ARMv7-M manual), 17 (readable
   disassembly in the trace).
 - Console and input: 66 (console input arrives faster than the baud rate), 48 (pasted lines are
@@ -246,11 +283,12 @@ against. **62**, the keyboard follow-ups left by the review of the #61 fixes, cl
 
 Issue 25 (boot to the MMBasic idle loop) closed on 2026-11-26, and measuring it corrected this
 document and [boot-trace.md](boot-trace.md). The test is `real_firmware_settles_in_the_idle_loop`
-in `crates/cmm2-core/tests/boot.rs`: it boots each image to the prompt, warms up two million
-instructions, and requires each of that image's two loop heads at least 10 times in a
-4,000-instruction window. The loop is per-image - b5 enters at instruction 611,477,320 at
-`0x0807A7EC` and `0x0809A352`, RC6 at 594,643,348 at `0x08078400` and `0x08098870`, and neither
-image's heads occur in the other. Its body polls `USART1_CR1` (toggling `RXNEIE`) and the RTC once
+in `crates/cmm2-core/tests/boot.rs`: it boots each image to the prompt, warms up five million
+instructions (the firmware may wait a whole frame before the loop), and requires each of that
+image's two loop heads at least 10 times in a 4,000-instruction window. The loop is per-image -
+b5's heads are `0x0807A7EC` and `0x0809A352`, RC6's `0x08078400` and `0x08098870`, and neither
+image's heads occur in the other. Its body polls
+`USART1_CR1` (toggling `RXNEIE`) and the RTC once
 per iteration; `TIM5_CNT`, `GPIOH_IDR` and `GPIOD_IDR` are read once per ~1 kHz tick by the
 interrupt path, 37 (or 36) times per 8 million instructions, **not** by the loop, which is what the
 issue and both documents had said. The tables are in [boot-trace.md](boot-trace.md) under "The idle

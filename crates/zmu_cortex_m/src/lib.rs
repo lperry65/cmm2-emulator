@@ -133,6 +133,12 @@ pub struct Processor {
     pub cycle_count: u64,
     pub instruction_count: u64,
 
+    /// The cycles that the data accesses of the instruction running have waited, not yet
+    /// charged.
+    pub(crate) data_wait: u32,
+    /// How many data accesses the instruction being executed has made.
+    pub(crate) data_nth: u32,
+
     /// Processor state register, status flags.
     pub psr: PSR,
 
@@ -419,6 +425,8 @@ impl Processor {
             running: true,
             exit_code: 0,
             cycle_count: 0,
+            data_wait: 0,
+            data_nth: 0,
             instruction_count: 0,
             exceptions: make_default_exception_priorities(),
             execution_priority: 0,

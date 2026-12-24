@@ -91,8 +91,9 @@ Register values I observed at boot, before the first prompt:
   card's status; the status byte (0x2000039B: bit 0 not initialised, bit 1 no disk, bit 2
   protected) is updated by the 1 kHz tick function at 0x0809F3A8, which reads `GPIOD_IDR` bit 3
   and `GPIOH_IDR` bit 12 each time (I measured gaps of 214,000 to 240,000 instructions between
-  reads, about 1 ms at the clock model's 2.2 cycles an instruction). A card is initialised again
-  only if the status says it is not (no card at the earlier attempt, or card-detect went high).
+  reads, about 1 ms at the 2.2 cycles an instruction of the clock model of that day). A card is
+  initialised again only if the status says it is not (no card at the earlier attempt, or
+  card-detect went high).
 - The first MMIO a card command causes is `GPIOC_IDR`/`GPIOD_IDR` reads, then `GPIOD_BSRR` (CS
   low) and a stream of `GPIOC_BSRR` writes (bit 10 clock, bit 12 MOSI) interleaved with
   `GPIOC_IDR` reads (bit 11 MISO). In FAST mode it is `SPI3_*` instead of `GPIOC_BSRR`, with

@@ -2846,3 +2846,54 @@ fn operations_outside_the_vocabulary_read_as_other() {
         );
     }
 }
+
+/// The cycles of each instruction of `code` in turn.
+fn step_cycles(code: &[u16], instructions: usize) -> Vec<u64> {
+    let mut cpu = cpu(code);
+    (0..instructions)
+        .map(|_| {
+            let before = cpu.cycle_count();
+            assert!(cpu.step().is_none());
+            cpu.cycle_count() - before
+        })
+        .collect()
+}
+
+#[test]
+fn a_load_costs_what_the_data_side_says() {
+    // mov.w r1, #0x24000000; ldr r0, [r1]; ldr r0, [r1]: AXI RAM with the data cache off
+    let off = step_cycles(&[0xF04F, 0x5110, 0x6808, 0x6808], 3);
+    assert_eq!(off[1], 2 + 5);
+    assert_eq!(off[2], 2 + 5);
+}
+
+#[test]
+fn a_write_of_ccr_turns_the_data_cache_on() {
+    // movw r2, #0xed14; movt r2, #0xe000; mov.w r3, #0x10000; str r3, [r2]; then as above
+    let on = step_cycles(
+        &[
+            0xF64E, 0x5214, 0xF2CE, 0x0200, 0xF44F, 0x3380, 0x6013, 0xF04F, 0x5110, 0x6808, 0x6808,
+        ],
+        7,
+    );
+    // the first load fetches the line and waits for its first part (7.3), the second finds it
+    assert_eq!(on[5], 2 + 7);
+    assert_eq!(on[6], 2);
+}
+
+#[test]
+fn a_system_reset_turns_the_data_cache_off_again() {
+    // as above, up to the write of CCR
+    let mut cpu = cpu(&[0xF64E, 0x5214, 0xF2CE, 0x0200, 0xF44F, 0x3380, 0x6013]);
+    for _ in 0..4 {
+        assert!(cpu.step().is_none());
+    }
+    // a load of AXI RAM: 7 for the line's first part with the cache on, 5 for the word with it off
+    let load = |cpu: &Cpu, now| {
+        let data = cpu.memory().data_side();
+        data.access(0x2400_0000, 4, false, now, 0)
+    };
+    assert_eq!(load(&cpu, 1000), 7);
+    cpu.reset();
+    assert_eq!(load(&cpu, 2000), 5);
+}

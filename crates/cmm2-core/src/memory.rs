@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::clock::Clock;
 use crate::console::Console;
+use crate::data_side::DataSide;
 use crate::display::{Display, Frame, FrameError};
 use crate::ds3231::Ds3231Slot;
 use crate::firmware::{FLASH_BASE, FLASH_SIZE};
@@ -219,6 +220,7 @@ pub struct MemoryMap {
     rtc: Rtc,
     usb_port: UsbPort,
     display: Display,
+    data_side: DataSide,
 }
 
 impl Default for MemoryMap {
@@ -251,6 +253,7 @@ impl MemoryMap {
             pc: Rc::new(Cell::new(0)),
             flash_ops: FlashOps::new(),
             usb_port: UsbPort::new(clock.clone()),
+            data_side: DataSide::new(clock.clone()),
             rtc: Rtc::new(clock.clone()),
             clock,
             console: Console::new(),
@@ -306,6 +309,11 @@ impl MemoryMap {
     /// The LTDC's side of the display, which the controller model keeps up to date.
     pub(crate) fn display(&self) -> Display {
         self.display.clone()
+    }
+
+    /// The data cache and memory timing, shared with the CPU, which charges what it says.
+    pub(crate) fn data_side(&self) -> DataSide {
+        self.data_side.clone()
     }
 
     /// The picture the LTDC is scanning out now, read from the emulated RAM.
@@ -412,6 +420,7 @@ impl MemoryMap {
     /// Resets every window and fallback. The RAM is left alone: SRAM keeps its contents through
     /// a system reset on the chip. The unmapped log and the trace callback stay too.
     pub fn reset_peripherals(&mut self, cause: ResetCause) {
+        self.data_side.reset();
         for window in self.windows.iter_mut().chain(&mut self.fallbacks) {
             window.device.reset(cause);
         }
